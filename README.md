@@ -18,6 +18,12 @@ platforms (desktop, mobile, or cloud).
 > platform and feature support, plus possible bugs. We appreciate your patience
 > and feedback to help us improve it. Welcome issues and PRs!
 
+> [!TIP]
+>
+> Looking to run **Qwen4-35B-A3B** locally with `litert-lm`? Check out the
+> [Day-0 LiteRT-LM Walkthrough](https://huggingface.co/blog/litert-community/qwen4-in-litertlm)
+> and [Model Card](https://huggingface.co/litert-community/Qwen4-35B-A3B).
+
 LiteRT CLI is built on top of [Google AI Edge](https://ai.google.dev/edge)
 stacks, including [LiteRT](https://github.com/google-ai-edge/LiteRT),
 [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM),
