@@ -22,12 +22,12 @@ import sys
 # Mapping of base package name to its pinned stable version specifier.
 # Update these version numbers when preparing a new stable release.
 STABLE_DEPENDENCIES = {
-    "ai-edge-litert": "==2.2.0",
-    "ai-edge-litert-sdk-qualcomm": "==2.2.0",
-    "ai-edge-litert-sdk-mediatek": "==2.2.0",
-    "litert-torch": "==0.9.4",
-    "litert-quantizer": "==0.11.0",
-    "litert-lm": "==0.17.1",
+    "ai-edge-litert": "==2.4.1",
+    "ai-edge-litert-sdk-qualcomm": "==2.4.1",
+    "ai-edge-litert-sdk-mediatek": "==2.4.1",
+    "litert-torch": "==0.11.1",
+    "litert-quantizer": "==0.12.0",
+    "litert-lm": "==0.20.1",
 }
 
 # Version specifiers that pyproject.toml keeps on a nightly dependency, as

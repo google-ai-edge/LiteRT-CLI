@@ -80,11 +80,12 @@ LITERT_BINARIES_BASE_URL_ANDROID: str = (
 # Keep updating the version in sync with LiteRT releases, referencing
 # https://github.com/google-ai-edge/LiteRT/blob/main/third_party/qairt/workspace.bzl#L25
 _QAIRT_VERSION_MAP = {
-    "nightly": "2.51.1.261002",  # Nightly / main branch
+    "nightly": "2.52.1.261105",  # Nightly / main branch
     "2.1.4": "2.44.0.260225",  # Stable 2.1.4 release
     "2.1.5": "2.44.0.260225",  # Stable 2.1.5 release
     "2.1.6": "2.47.0.260601",  # Stable 2.1.6 release
     "2.2.0": "2.47.0.260601",  # Stable 2.2.0 release
+    "2.4.1": "2.52.0.261104",  # Stable 2.4.1 release
 }
 # A release missing from the map is newer than the map: use the newest SDK.
 QAIRT_SDK_VERSION: str = _QAIRT_VERSION_MAP.get(
