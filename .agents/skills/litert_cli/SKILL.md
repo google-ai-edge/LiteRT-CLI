@@ -15,9 +15,9 @@ command on desktop, device, or Google Cloud.
 Before running any `litert` commands, you must ensure a Python virtual
 environment is active and the `litert-cli` package is correctly installed.
 
-LiteRT CLI requires Python 3.10 or newer (3.10 is deprecated; prefer 3.11+, it
-is verified in 3.13). Install either the nightly `litert-cli-nightly` or the
-stable `litert-cli` package, never both in the same virtual environment.
+LiteRT CLI requires Python 3.11 or newer (it is verified in 3.13). Install
+either the nightly `litert-cli-nightly` or the stable `litert-cli` package,
+never both in the same virtual environment.
 Command dependencies (extras such as `convert`, `quantize`, `compile`, `lm`,
 `visualize`) are installed on first use; to pre-install them (offline or CI),
 install e.g. `litert-cli-nightly[convert,lm]` or `litert-cli-nightly[all]`.

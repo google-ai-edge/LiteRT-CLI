@@ -49,10 +49,7 @@ Please install `litert-cli-nightly` from PyPI or from local clone. LiteRT CLI
 will install the dependencies on-demand, based on which commands to run, to
 speed up initial installation.
 
-LiteRT CLI requires Python 3.10 or newer, and is verified in Python 3.13.
-Support for Python 3.10 is deprecated (it prints a warning) and will be removed
-in the next release, following its upstream end-of-life, so please use Python
-3.11 or newer.
+LiteRT CLI requires Python 3.11 or newer, and is verified in Python 3.13.
 
 We support installation using either
 **[uv](https://docs.astral.sh/uv/getting-started/installation/)** (recommended
