@@ -2,9 +2,9 @@
 
 A convenient command-line toolkit to streamline
 [LiteRT](https://ai.google.dev/edge/litert) related development workflows,
-including converting, quantizing, compiling, running, benchmarking and
-visualizing LiteRT (TFLite) models on various hardware (CPU / GPU / NPU) across
-platforms (desktop, mobile, or cloud).
+including converting, quantizing, compiling, running, verifying, benchmarking
+and visualizing LiteRT (TFLite) models on various hardware (CPU / GPU / NPU)
+across platforms (desktop, mobile, or cloud).
 
 🚀 [Installation](#-installation) ｜ 📓
 [Try Colab](https://github.com/google-ai-edge/LiteRT-CLI/blob/main/examples/litert_cli.ipynb)
@@ -253,6 +253,7 @@ uv pip install "litert-cli-nightly[convert,lm]"
 Variable                                     | Description
 -------------------------------------------- | -----------
 `LITERT_VERBOSE`                             | Set to `1` to enable verbose logging.
+`LITERT_JSON`                                | Set to `1` for the same effect as `litert --json` (see [Verify a model against a reference](#13-verify-a-model-against-a-reference)).
 `LITERT_GCP_PROJECT`                         | Default GCP project for `litert benchmark --ddp`, when `--gcp-project` is not set.
 `LITERT_GCP_BUCKET`                          | Default GCS bucket for `litert benchmark --ddp`, when `--gcp-bucket` is not set. Defaults to `<project>-devicerun`.
 `LITERT_DISABLE_MODEL_CACHES`                | Set to `1` to make `litert benchmark` run `benchmark_model` once, without the XNNPACK and GPU caches.
@@ -621,3 +622,52 @@ litert delete my_model -y
 # connected Android device. Asks for confirmation; -y skips it.
 litert clean
 ```
+
+### 13. Verify a model against a reference
+
+`litert verify` runs a model on the host machine and compares its outputs with
+a reference, so you can check that a model is still correct after it was
+re-authored, quantized, or moved to another accelerator. The reference is
+either a pair of `.npz` files keyed by signature input/output names, or another
+LiteRT model that is run on CPU with the same inputs.
+
+```bash
+# Compare with reference outputs dumped from the original framework
+litert verify candidate.tflite \
+  --inputs ref/inputs.npz \
+  --expected ref/outputs.npz
+
+# Compare with another LiteRT model on the same seeded random inputs
+litert verify candidate.tflite --against model.tflite
+
+# Compare GPU with the CPU reference, and keep the inputs and outputs in ref/
+litert verify model.tflite --against model.tflite --gpu --save ref/
+
+# Weight-only quantized model vs its float original, with a looser tolerance
+litert verify model_dr.tflite --against model.tflite --atol 0.05
+
+# Also write every intermediate tensor, to find the first op that diverges
+litert verify candidate.tflite --against model.tflite --dump-intermediates dump/
+
+# Print the result as one JSON document on stdout (prose goes to stderr)
+litert --json verify candidate.tflite --against model.tflite
+```
+
+*   Outputs are compared with `numpy.isclose`, with `--atol 1e-5` and `--rtol
+    1e-4` by default. The maximum and mean absolute differences are printed for
+    every output, including the ones that pass.
+*   The exit code is `0` when every output is within tolerance, `5` when the
+    model ran but an output is not, and `1` when the model could not be run.
+*   The reference may cover only some of the model's outputs. The others are
+    reported as `SKIP` and do not fail the run.
+*   `--save DIR` writes `inputs.npz`, `outputs.npz` (the reference outputs) and
+    `actual.npz` (the model's own outputs), which can be the reference or the
+    inputs of a later run.
+*   `--dump-intermediates DIR` writes `intermediates.npz` and an
+    `intermediates.json` index in execution order. It holds every activation
+    uncompressed, and needs a model that fits in a 2 GiB FlatBuffer and has
+    signature defs. A failed dump is a warning and does not change the result.
+*   `--json` goes right after `litert`. `verify` is the only command that
+    supports it so far; the others exit with a usage error.
+*   Both models must take inputs of the same dtype: a model with int8/uint8
+    inputs cannot be verified against its float original yet.
