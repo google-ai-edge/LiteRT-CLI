@@ -671,3 +671,24 @@ litert --json verify candidate.tflite --against model.tflite
     supports it so far; the others exit with a usage error.
 *   Both models must take inputs of the same dtype: a model with int8/uint8
     inputs cannot be verified against its float original yet.
+
+### 14. Add a command from another package
+
+An installed Python package can add commands to `litert`. It names them in its
+`pyproject.toml`, each one a [click](https://click.palletsprojects.com/) command:
+
+```toml
+[project.entry-points."litert_cli.commands"]
+hello = "my_package.cli:hello_cmd"
+```
+
+```bash
+pip install my-package
+litert --help         # Lists hello with the other commands
+litert hello --name Ann
+```
+
+*   The commands of LiteRT CLI cannot be replaced: a package command with the
+    name of one of them is ignored.
+*   The package is imported only for its own command and for `litert --help`. If
+    that fails, `litert --help` says so and all other commands keep working.

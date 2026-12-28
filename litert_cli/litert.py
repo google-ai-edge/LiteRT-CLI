@@ -25,6 +25,24 @@ import sys
 import click
 
 
+# Module and object of each command.
+_ROUTES = {
+    'benchmark': ('litert_cli.commands.benchmark.cli', 'benchmark_cmd'),
+    'clean': ('litert_cli.commands.clean', 'clean_cmd'),
+    'compile': ('litert_cli.commands.compile', 'compile_cmd'),
+    'convert': ('litert_cli.commands.convert.cli', 'convert_cmd'),
+    'delete': ('litert_cli.commands.delete', 'delete_cmd'),
+    'download': ('litert_cli.commands.download', 'download_cmd'),
+    'import': ('litert_cli.commands.import', 'import_cmd'),
+    'list': ('litert_cli.commands.list', 'list_cmd'),
+    'lm': ('litert_cli.commands.lm', 'lm_cmd'),
+    'quantize': ('litert_cli.commands.quantize', 'quantize_cmd'),
+    'run': ('litert_cli.commands.run.cli', 'run_cmd'),
+    'verify': ('litert_cli.commands.verify', 'verify_cmd'),
+    'visualize': ('litert_cli.commands.visualize', 'visualize_cmd'),
+}
+
+
 def _environment_error_message(error: BaseException) -> str | None:
   """Returns a one-line message for an error caused by the environment.
 
@@ -92,45 +110,21 @@ class LazyCLI(click.Group):
 
   def list_commands(self, ctx: click.Context) -> list[str]:
     del self
-    return [
-        'benchmark',
-        'clean',
-        'compile',
-        'convert',
-        'delete',
-        'download',
-        'import',
-        'list',
-        'lm',
-        'quantize',
-        'run',
-        'verify',
-        'visualize',
-    ]
+    from litert_cli.core import extensions  # pylint: disable=g-import-not-at-top
+
+    return sorted([*_ROUTES, *extensions.find(_ROUTES)])
 
   def get_command(
       self, ctx: click.Context, cmd_name: str
   ) -> click.Command | None:
     del self
-    routes = {
-        'benchmark': ('litert_cli.commands.benchmark.cli', 'benchmark_cmd'),
-        'clean': ('litert_cli.commands.clean', 'clean_cmd'),
-        'compile': ('litert_cli.commands.compile', 'compile_cmd'),
-        'convert': ('litert_cli.commands.convert.cli', 'convert_cmd'),
-        'delete': ('litert_cli.commands.delete', 'delete_cmd'),
-        'download': ('litert_cli.commands.download', 'download_cmd'),
-        'import': ('litert_cli.commands.import', 'import_cmd'),
-        'list': ('litert_cli.commands.list', 'list_cmd'),
-        'lm': ('litert_cli.commands.lm', 'lm_cmd'),
-        'quantize': ('litert_cli.commands.quantize', 'quantize_cmd'),
-        'run': ('litert_cli.commands.run.cli', 'run_cmd'),
-        'verify': ('litert_cli.commands.verify', 'verify_cmd'),
-        'visualize': ('litert_cli.commands.visualize', 'visualize_cmd'),
-    }
-    if cmd_name not in routes:
-      return None
+    if cmd_name not in _ROUTES:
+      from litert_cli.core import extensions  # pylint: disable=g-import-not-at-top
 
-    module_path, obj_name = routes[cmd_name]
+      point = extensions.find(_ROUTES).get(cmd_name)
+      return extensions.load(point) if point else None
+
+    module_path, obj_name = _ROUTES[cmd_name]
     try:
       mod = importlib.import_module(module_path)
       return getattr(mod, obj_name)
