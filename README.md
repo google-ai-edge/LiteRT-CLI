@@ -667,8 +667,8 @@ litert --json verify candidate.tflite --against model.tflite
     `intermediates.json` index in execution order. It holds every activation
     uncompressed, and needs a model that fits in a 2 GiB FlatBuffer and has
     signature defs. A failed dump is a warning and does not change the result.
-*   `--json` goes right after `litert`. `verify` is the only command that
-    supports it so far; the others exit with a usage error.
+*   `--json` goes right after `litert`. Only `verify` and `doctor` support it so
+    far; the others exit with a usage error.
 *   Both models must take inputs of the same dtype: a model with int8/uint8
     inputs cannot be verified against its float original yet.
 
@@ -692,3 +692,38 @@ litert hello --name Ann
     name of one of them is ignored.
 *   The package is imported only for its own command and for `litert --help`. If
     that fails, `litert --help` says so and all other commands keep working.
+
+### 15. Use a local model in a coding agent
+
+`litert connect` prints the configuration that points
+[OpenCode](https://opencode.ai) or [Pi](https://pi.dev) at an OpenAI-compatible
+server on your machine.
+
+```bash
+# Start a server with the models of `litert lm list`
+litert lm serve
+
+# In another terminal, in the folder of your project
+litert connect opencode --output opencode.json
+opencode
+
+# Name the model if the server has several
+litert connect pi --model my_model --output ~/.pi/agent/models.json
+```
+
+An existing file is only replaced with `--force`. See `litert connect --help`
+for a second, faster model for side jobs, the reasoning effort and the length of
+the context.
+
+### 16. Check the installation
+
+```bash
+# Versions, conflicting packages, optional parts, adb, login and disk space
+litert doctor
+
+# The same as one JSON document
+litert --json doctor
+```
+
+It installs, downloads and starts nothing, says how to fix each problem, and
+exits with `1` if there is one.

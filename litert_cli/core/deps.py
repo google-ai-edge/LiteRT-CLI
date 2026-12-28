@@ -75,6 +75,13 @@ def _is_installed(groups: tuple[tuple[str, ...], ...]) -> bool:
   return True
 
 
+def is_extra_installed(extra_name: str) -> bool:
+  """Returns whether the packages of an extra are there. Installs nothing."""
+  return constants.IS_INTERNAL_ENV or _is_installed(
+      _PACKAGE_BY_EXTRA[extra_name]
+  )
+
+
 def _source_checkout_root() -> pathlib.Path | None:
   """Returns the repository root when running from a source checkout."""
   # A source checkout: <repo>/litert_cli/core/deps.py.

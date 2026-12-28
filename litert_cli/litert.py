@@ -30,8 +30,10 @@ _ROUTES = {
     'benchmark': ('litert_cli.commands.benchmark.cli', 'benchmark_cmd'),
     'clean': ('litert_cli.commands.clean', 'clean_cmd'),
     'compile': ('litert_cli.commands.compile', 'compile_cmd'),
+    'connect': ('litert_cli.commands.connect', 'connect_cmd'),
     'convert': ('litert_cli.commands.convert.cli', 'convert_cmd'),
     'delete': ('litert_cli.commands.delete', 'delete_cmd'),
+    'doctor': ('litert_cli.commands.doctor', 'doctor_cmd'),
     'download': ('litert_cli.commands.download', 'download_cmd'),
     'import': ('litert_cli.commands.import', 'import_cmd'),
     'list': ('litert_cli.commands.list', 'list_cmd'),
@@ -41,6 +43,7 @@ _ROUTES = {
     'verify': ('litert_cli.commands.verify', 'verify_cmd'),
     'visualize': ('litert_cli.commands.visualize', 'visualize_cmd'),
 }
+BUILTIN_COMMANDS = frozenset(_ROUTES)
 
 
 def _environment_error_message(error: BaseException) -> str | None:

@@ -21,7 +21,8 @@ A package adds a command with an entry point in its pyproject.toml:
   hello = "my_package.cli:hello_cmd"   # a click.Command
 
 After `pip install my-package`, `litert hello` runs it and `litert --help` lists
-it. The package is only imported when one of the two needs it. A command of LiteRT
+it. The package is only imported when one of the two needs it. A command of
+LiteRT
 CLI cannot be replaced: an entry point with its name is ignored.
 """
 
@@ -58,6 +59,22 @@ def find(
   return found
 
 
+def _load(point: importlib.metadata.EntryPoint) -> click.Command:
+  command = point.load()
+  if not isinstance(command, click.Command):
+    raise TypeError(f"{point.value} is not a click command")
+  return command
+
+
+def check(point: importlib.metadata.EntryPoint) -> str | None:
+  """Returns why the command of an entry point cannot be used, if so."""
+  try:
+    _load(point)
+    return None
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    return f"{type(e).__name__}: {e}"
+
+
 def load(point: importlib.metadata.EntryPoint) -> click.Command:
   """Returns the command of an entry point.
 
@@ -67,13 +84,9 @@ def load(point: importlib.metadata.EntryPoint) -> click.Command:
   Args:
     point: One of the results of `find`.
   """
-  try:
-    command = point.load()
-    if not isinstance(command, click.Command):
-      raise TypeError(f"{point.value} is not a click command")
-    return command
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    reason = f"{type(e).__name__}: {e}"
+  reason = check(point)
+  if reason is None:
+    return _load(point)
 
   def fail() -> None:
     raise click.ClickException(
