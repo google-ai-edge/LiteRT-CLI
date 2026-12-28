@@ -43,7 +43,7 @@ _SPECIAL_BUILD = re.compile(
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 
-def _litert_lm() -> str:
+def litert_lm() -> str:
   """Returns the path of the litert-lm program."""
   # Next to this Python first: the virtual environment may not be active.
   folder = pathlib.Path(sys.executable or "").parent
@@ -59,11 +59,12 @@ def _litert_lm() -> str:
 
 
 def _import(args: Sequence[str]) -> None:
-  if subprocess.run([_litert_lm(), "import", *args], check=False).returncode:
+  deps.ensure_extra("lm")
+  if subprocess.run([litert_lm(), "import", *args], check=False).returncode:
     raise click.ClickException(f"Could not import {args[-1]}.")
 
 
-def _general_files(files: Sequence[str]) -> list[str]:
+def general_files(files: Sequence[str]) -> list[str]:
   """Returns the .litertlm files of a repo that a computer may run.
 
   Leaves out builds for certain chips and for browsers, if others are there.
@@ -74,7 +75,9 @@ def _general_files(files: Sequence[str]) -> list[str]:
     files: The .litertlm files of a repo.
   """
   general = [f for f in files if not _SPECIAL_BUILD.search(f)] or list(files)
-  shortest = min(general, key=len, default="")
+  if not general:
+    return []
+  shortest = min(general, key=len)
   stem = shortest.removesuffix(".litertlm")
   return [shortest] if all(f.startswith(stem) for f in general) else general
 
@@ -97,7 +100,7 @@ def _import_repo(repo_id: str) -> str:
           f" `litert convert {repo_id}` (see `litert convert --help`)."
       )
     raise click.ClickException(message)
-  general = _general_files(files)
+  general = general_files(files)
   if len(general) > 1:
     raise click.ClickException(
         f"{repo_id} has {len(general)} .litertlm files that may fit. Import"
@@ -173,19 +176,20 @@ def _check_address(host: str, port: int) -> None:
     ) from e
 
 
-def _run_server(command: list[str]) -> None:
-  """Runs the server until it ends."""
+def run_litert_lm(args: Sequence[str]) -> None:
+  """Runs litert-lm in place of this program."""
+  command = [litert_lm(), *args]
   if os.name != "nt":
-    # Takes the place of this process, so whoever stops it stops the server.
+    # Takes the place of this process, so whoever stops it stops litert-lm.
     os.execv(command[0], command)
   try:
     sys.exit(subprocess.run(command, check=False).returncode)
-  except KeyboardInterrupt:  # The server got it as well and has ended.
+  except KeyboardInterrupt:  # litert-lm got it as well and has ended.
     sys.exit(130)
 
 
 def prepare_model(reference: str) -> str:
-  """Makes a model available to the server and returns its name there.
+  """Makes a model available to litert-lm and returns its name there.
 
   Args:
     reference: The name of an imported model, a .litertlm file, or a Hugging
@@ -304,9 +308,9 @@ def serve_cmd(
         " default is often too short for its first message."
     )
   sys.stdout.flush()
-  command = [_litert_lm(), "serve", "--host", host, "--port", str(port)]
+  command = ["serve", "--host", host, "--port", str(port)]
   values = {"max_num_tokens": context_window, "backend": accelerator}
   values = {k: v for k, v in values.items() if v}
   if values:
     command += ["--config", _write_config(names, values, port)]
-  _run_server(command)
+  run_litert_lm(command)

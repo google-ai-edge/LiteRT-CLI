@@ -193,7 +193,7 @@ class ServeTest(absltest.TestCase):
     )
     self.enterContext(mock.patch.object(shutil, "which", return_value=None))
     with self.assertRaisesRegex(Exception, "executable not found"):
-      serve._litert_lm()  # pylint: disable=protected-access
+      serve.litert_lm()  # pylint: disable=protected-access
 
   def test_settings_override_a_copy_of_the_config(self):
     self.enterContext(

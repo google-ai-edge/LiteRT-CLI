@@ -152,6 +152,14 @@ instructions, and [Run and benchmark LLMs](#7-run-and-benchmark-a-generative-llm
 for what `litert lm` adds.
 
 ```bash
+# Download a model once, then chat with it
+litert run litert-community/gemma-4-E2B-it-litert-lm
+
+# Ask once. A .litertlm file or a name in `litert lm list` works as well
+litert run litert-community/gemma-4-E2B-it-litert-lm \
+  --prompt "What is the capital of France?"
+
+# With all options of LiteRT-LM
 litert lm run  \
   --from-huggingface-repo=litert-community/gemma-4-E2B-it-litert-lm \
   gemma-4-E2B-it.litertlm \

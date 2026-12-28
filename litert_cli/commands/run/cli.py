@@ -34,6 +34,7 @@ import os
 import textwrap
 
 import click
+from click import core
 from litert_cli.core import constants
 from litert_cli.core import utils
 
@@ -44,6 +45,7 @@ from litert_cli.core import utils
         Run LiteRT models locally or on device.
 
         MODEL: Path to the LiteRT model (.tflite) or a Model Reference (e.g., nvidia/parakeet-ctc-0.6b).
+        For a language model: a .litertlm file, a name in `litert lm list`, or a Hugging Face repo id.
 
         Examples:
 
@@ -86,6 +88,12 @@ from litert_cli.core import utils
             OR explicitly:
 
             $ litert run model.tflite --accelerator npu,gpu,cpu
+
+          9. Chat with a language model, or ask it once:
+
+            $ litert run litert-community/gemma-4-E2B-it-litert-lm
+
+            $ litert run model.litertlm --prompt "What is the capital of France?"
         """),
 )
 @click.argument("model", type=str)
@@ -99,6 +107,10 @@ from litert_cli.core import utils
         "You can specify multiple inputs using format: --input name=value "
         "or just --input value if the model has only one input."
     ),
+)
+@click.option(
+    "--prompt",
+    help="Text for a language model. Without it, a chat starts.",
 )
 @click.option(
     "--model-params",
@@ -177,9 +189,10 @@ from litert_cli.core import utils
 )
 @click.pass_context
 def run_cmd(
-    unused_ctx: click.Context,
+    ctx: click.Context,
     model: str,
     inputs: Sequence[str],
+    prompt: str | None,
     model_params: Sequence[str],
     model_help: bool,
     target: str,
@@ -196,9 +209,10 @@ def run_cmd(
   r"""Runs LiteRT models locally or on device.
 
   Args:
-    unused_ctx: Click context.
-    model: Path to the LiteRT model (.tflite).
+    ctx: Click context.
+    model: Path to the LiteRT model (.tflite), or a language model.
     inputs: Tuple of input assignments (e.g., 'name=value' or just 'value').
+    prompt: Text for a language model.
     model_params: Model specific parameters.
     model_help: Show help specific to the matched model plugin.
     target: Execution target ('desktop' or 'android').
@@ -262,6 +276,28 @@ def run_cmd(
     # If the plugin handled it or showed help, we exit
     return
   # ----------------------------------
+
+  from litert_cli.commands.run import language_model  # pylint: disable=g-import-not-at-top
+
+  reference = language_model.find(model, resolved_model_path)
+  if reference is not None:
+    utils.restore_stderr()  # For the messages of litert-lm.
+    given = {
+        p.opts[0]
+        for p in ctx.command.params
+        if p.name != "target"
+        and ctx.get_parameter_source(p.name) is core.ParameterSource.COMMANDLINE
+    }
+    if target == "android":
+      given.add("--android")
+    flags = {"cpu": cpu, "gpu": gpu, "npu": npu}
+    chosen = {name for name, is_set in flags.items() if is_set}
+    if ctx.params["accelerator"]:
+      chosen.update(accelerator.split(","))
+    language_model.run(reference, prompt, sorted(chosen), given)
+    return
+  if prompt is not None:
+    raise click.UsageError("--prompt is for language models. Use --input.")
 
   if not os.path.isfile(resolved_model_path):
     raise click.ClickException(
