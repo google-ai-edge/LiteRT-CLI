@@ -26,7 +26,7 @@ import urllib.parse
 import click
 import requests
 
-# Where `litert lm serve` listens.
+# Where `litert serve` listens.
 _DEFAULT_BASE_URL = "http://127.0.0.1:9379"
 _TIMEOUT_SECS = 5
 _EFFORTS = ("none", "minimal", "low", "medium", "high")
@@ -57,7 +57,7 @@ def _only_model(root: str, api_key: str) -> str:
   except (requests.RequestException, ValueError, KeyError, TypeError) as e:
     raise click.ClickException(
         f"Could not ask {root} for its models ({type(e).__name__}). Start a"
-        " server with `litert lm serve`, or name the model with --model."
+        " server with `litert serve`, or name the model with --model."
     ) from e
   if not ids:
     raise click.ClickException(
@@ -193,7 +193,7 @@ def _write(path: pathlib.Path, text: str, force: bool) -> None:
     "--api-key",
     default="litert-local",
     show_default=True,
-    help="Key to send. `litert lm serve` does not check it.",
+    help="Key to send. `litert serve` does not check it.",
 )
 @click.option(
     "--output",
@@ -216,7 +216,7 @@ def connect_cmd(
 
   Examples:
 
-    $ litert lm serve
+    $ litert serve
 
     $ litert connect opencode --output opencode.json && opencode
 
@@ -245,9 +245,14 @@ def connect_cmd(
     path = "~/.pi/agent/models.json"
     start = f"pi --provider litert --model {model}"
   text = json.dumps(config, indent=2) + "\n"
+  note = (
+      f"The server must allow {context_window} tokens (litert serve"
+      f" --context-window {context_window}). Else the agent can repeat its"
+      " first message forever."
+  )
   if output is None:
     click.echo(text, nl=False)
-    click.echo(f"Save this as {path}, then run: {start}", err=True)
+    click.echo(f"Save this as {path}, then run: {start}\n{note}", err=True)
     return
   _write(output.expanduser(), text, force)
-  click.echo(f"Wrote {output}. Now run: {start}")
+  click.echo(f"Wrote {output}. Now run: {start}\n{note}")

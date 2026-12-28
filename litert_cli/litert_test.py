@@ -55,6 +55,7 @@ class LitertTest(parameterized.TestCase):
             'lm',
             'quantize',
             'run',
+            'serve',
             'verify',
             'visualize',
         ],
@@ -89,6 +90,7 @@ class LitertTest(parameterized.TestCase):
       'lm',
       'quantize',
       'run',
+      'serve',
   )
   def test_cli_help(self, expected_string) -> None:
     runner = testing.CliRunner()

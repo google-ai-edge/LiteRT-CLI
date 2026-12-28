@@ -94,7 +94,7 @@ class ConnectTest(absltest.TestCase):
 
   def test_no_server(self):
     args = ("opencode", "--base-url", "http://127.0.0.1:1")
-    self.assertIn("litert lm serve", self._run(*args, code=1).stderr)
+    self.assertIn("litert serve", self._run(*args, code=1).stderr)
     # A named model needs no server.
     config = json.loads(self._run(*args, "--model", "m").stdout)
     self.assertEqual(config["model"], "litert/m")
@@ -135,6 +135,7 @@ class ConnectTest(absltest.TestCase):
     self.assertEqual(provider["baseUrl"], "http://127.0.0.1:9379/v1")
     self.assertEqual(provider["models"][0]["id"], "org/m")
     self.assertIn("pi --provider litert --model org/m", result.stderr)
+    self.assertIn("litert serve --context-window 32768", result.stderr)
 
   def test_a_file_is_private_and_not_replaced_by_accident(self):
     path = self.dir / "new" / "opencode.json"

@@ -40,6 +40,7 @@ _ROUTES = {
     'lm': ('litert_cli.commands.lm', 'lm_cmd'),
     'quantize': ('litert_cli.commands.quantize', 'quantize_cmd'),
     'run': ('litert_cli.commands.run.cli', 'run_cmd'),
+    'serve': ('litert_cli.commands.serve', 'serve_cmd'),
     'verify': ('litert_cli.commands.verify', 'verify_cmd'),
     'visualize': ('litert_cli.commands.visualize', 'visualize_cmd'),
 }

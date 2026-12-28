@@ -153,10 +153,15 @@ def looks_like_hf_repo(reference: str) -> bool:
     return False
   if os.path.exists(reference):
     return False
-  return not os.path.isfile(_imported_litert_lm_model(reference))
+  return not is_imported(reference)
 
 
-def _imported_litert_lm_model(model_id: str) -> str:
+def is_imported(model_id: str) -> bool:
+  """Returns True if `litert lm list` has a model of this name."""
+  return os.path.isfile(imported_path(model_id))
+
+
+def imported_path(model_id: str) -> str:
   # Where `litert-lm import` puts a model, as litert-lm resolves it first:
   # $LITERT_LM_DIR (default ~/.litert-lm)/models/<org--name>/model.litertlm.
   base = os.environ.get("LITERT_LM_DIR") or os.path.join(

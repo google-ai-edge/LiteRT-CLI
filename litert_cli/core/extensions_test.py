@@ -42,6 +42,7 @@ _BUILTIN = [
     "lm",
     "quantize",
     "run",
+    "serve",
     "verify",
     "visualize",
 ]

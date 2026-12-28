@@ -700,8 +700,8 @@ litert hello --name Ann
 server on your machine.
 
 ```bash
-# Start a server with the models of `litert lm list`
-litert lm serve
+# Start a server. Coding agents need a long context.
+litert serve my_model --context-window 32768
 
 # In another terminal, in the folder of your project
 litert connect opencode --output opencode.json
@@ -727,3 +727,32 @@ litert --json doctor
 
 It installs, downloads and starts nothing, says how to fix each problem, and
 exits with `1` if there is one.
+
+### 17. Serve a model to other programs
+
+`litert serve` answers requests for the OpenAI API on your machine. It prepares
+the models you name and then runs `litert-lm serve`.
+
+```bash
+# A Hugging Face repo id: its general .litertlm file is downloaded once
+litert serve litert-community/gemma-4-E2B-it-litert-lm
+
+# A file, which gets the name my_model
+litert serve ./my_model.litertlm --port 8000 --accelerator gpu
+
+# All models of `litert lm list`
+litert serve
+```
+
+The server prints the names of the models when it starts. Use them in requests:
+
+```bash
+curl http://127.0.0.1:9379/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "my_model", "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+*   One request is answered at a time; others wait. A model is loaded by its
+    first request, and asking for another model replaces it.
+*   Only programs on the same machine can connect. With `--host 0.0.0.0` others
+    can as well, and no key is checked.
