@@ -1,0 +1,288 @@
+# Copyright 2026 The LiteRT CLI Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
+from __future__ import annotations
+
+import base64
+import http.client
+import http.server
+import json
+import os
+import socket
+import threading
+from unittest import mock
+
+from absl.testing import absltest
+from litert_cli.core import media_server
+from litert_cli.core import runners
+
+
+class _Chat(http.server.BaseHTTPRequestHandler):
+  """In place of `litert-lm serve`."""
+
+  protocol_version = "HTTP/1.1"
+
+  def log_message(self, *args):
+    pass
+
+  def do_GET(self):
+    self._send(json.dumps({"object": "list", "data": [{"id": "chat"}]}))
+
+  def do_POST(self):
+    body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+    if body == "cut":
+      self.send_response(200)
+      self.send_header("Content-Length", "100")
+      self.end_headers()
+      self.wfile.write(b"part")
+      self.close_connection = True
+      return
+    if "stream" not in body:
+      self._send(f"{self.path} {self.headers['Authorization']} {body}")
+      return
+    self.send_response(200)
+    self.send_header("Content-Type", "text/event-stream")
+    self.end_headers()
+    for i in range(3):
+      self.wfile.write(f"data: {i}\n\n".encode())
+      self.wfile.flush()
+      if i == 0:
+        self.server.go_on.wait(10)
+    self.close_connection = True
+
+  def _send(self, text: str):
+    self.send_response(418)
+    self.send_header("Content-Length", str(len(text)))
+    self.end_headers()
+    self.wfile.write(text.encode())
+
+
+class MediaServerTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.enterContext(
+        mock.patch.object(media_server._Handler, "log_message")  # pylint: disable=protected-access
+    )
+    self.asked = []
+    self.failure = None
+    self.chat = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Chat)
+    self.chat.go_on = threading.Event()
+    self._start(self.chat)
+    self.server = self._serve(self.chat.server_port)
+
+  def _start(self, server):
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    self.addCleanup(server.server_close)
+    self.addCleanup(server.shutdown)
+
+  def _serve(self, chat_port: int | None):
+    process = mock.Mock(run=self._run)
+    media = {
+        "ear": media_server.Media(runners.TRANSCRIPTION, process),
+        "voice": media_server.Media(runners.SPEECH, process),
+        "brush": media_server.Media(runners.IMAGE, process),
+    }
+    server = media_server.Server("127.0.0.1", 0, media, chat_port)
+    self._start(server)
+    return server
+
+  def _run(self, inputs: runners.Inputs) -> runners.Outputs:
+    self.asked.append(inputs)
+    if self.failure:
+      raise self.failure
+    return runners.Outputs(text="hello", audio=b"RIFF", image=b"PNG")
+
+  def _ask(self, path, body=None, headers=None, method="POST", server=None):
+    connection = http.client.HTTPConnection(
+        "127.0.0.1", (server or self.server).server_port, timeout=20
+    )
+    self.addCleanup(connection.close)
+    if isinstance(body, dict):
+      body = json.dumps(body)
+      headers = {"Content-Type": "application/json", **(headers or {})}
+    connection.request(method, path, body, headers or {})
+    answer = connection.getresponse()
+    return answer.status, answer.read()
+
+  def _form(self, audio: bytes, **fields: str):
+    parts = [
+        f'--XyZ\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+        for k, v in fields.items()
+    ]
+    head = (
+        '--XyZ\r\nContent-Disposition: form-data; name="file";'
+        ' filename="a b.wav"\r\nContent-Type: audio/wav\r\n\r\n'
+    )
+    body = "".join(parts).encode() + head.encode() + audio + b"\r\n--XyZ--\r\n"
+    return body, {"Content-Type": "multipart/form-data; boundary=XyZ"}
+
+  def test_transcription(self):
+    sound = os.urandom(5000) + b"\r\n--Xy\r\n\r\n\0\r\n"
+    path = "/v1/audio/transcriptions"
+    status, body = self._ask(path, *self._form(sound, model="ear"))
+    self.assertEqual((status, json.loads(body)), (200, {"text": "hello"}))
+    self.assertEqual(self.asked, [runners.Inputs(audio=sound)])
+    form = self._form(b"x", model="ear", language="en", response_format="text")
+    self.assertEqual(self._ask(path, *form), (200, b"hello\n"))
+    self.assertEqual(self.asked[1].options, {"language": "en"})
+
+  def test_speech(self):
+    body = {"model": "voice", "input": "Hi", "voice": "a", "speed": 1.0}
+    self.assertEqual(self._ask("/v1/audio/speech", body), (200, b"RIFF"))
+    self.assertEqual(
+        self.asked, [runners.Inputs(text="Hi", options={"voice": "a"})]
+    )
+
+  def test_images(self):
+    body = {"model": "brush", "prompt": "fox", "n": 2, "size": "64x32"}
+    status, answer = self._ask("/v1/images/generations", body)
+    self.assertEqual(status, 200)
+    image = {"b64_json": base64.b64encode(b"PNG").decode()}
+    self.assertEqual(json.loads(answer)["data"], [image, image])
+    self.assertEqual(
+        [i.options for i in self.asked],
+        [{"width": 64, "height": 32}, {"width": 64, "height": 32, "seed": 1}],
+    )
+    body = {"model": "brush", "prompt": "fox", "seed": 0}
+    self.assertEqual(self._ask("/v1/images/generations", body)[0], 200)
+    self.assertEqual(self.asked[2].options, {"seed": 0})
+
+  def test_wrong_requests(self):
+    speech, images = "/v1/audio/speech", "/v1/images/generations"
+    ask = {"model": "voice", "input": "Hi"}
+    draw = {"model": "brush", "prompt": "fox"}
+    for path, body, status, message in (
+        (speech, {**ask, "model": "no"}, 404, "No model 'no'"),
+        (speech, {**ask, "model": "brush"}, 404, "No model 'brush'"),
+        (speech, {"input": "Hi"}, 400, "model is missing"),
+        (speech, {**ask, "input": " "}, 400, "input is missing"),
+        (speech, {**ask, "response_format": "mp3"}, 400, "can only be wav"),
+        (speech, {**ask, "speed": 2}, 400, "speed can only be 1"),
+        (images, {**draw, "size": "big"}, 400, "like 512x512"),
+        (images, {**draw, "n": 50}, 400, "from 1 to 4"),
+        (images, {**draw, "n": 0}, 400, "n must be"),
+        (images, {**draw, "n": True}, 400, "n must be"),
+        (images, {**draw, "seed": [1], "n": 2}, 400, "seed must be"),
+        (images, {**draw, "steps": 0}, 400, "steps must be"),
+        (images, {**draw, "size": "0x64"}, 400, "like 512x512"),
+        (speech, {**ask, "speed": True}, 400, "speed can only be 1"),
+        (speech, {**ask, "voice": {"id": "a"}}, 400, "voice must be text"),
+        (images, {**draw, "response_format": "url"}, 400, "b64_json"),
+        ("/v1/audio/transcriptions", ask, 400, "multipart/form-data"),
+    ):
+      with self.subTest(message):
+        got, answer = self._ask(path, body)
+        self.assertEqual(got, status)
+        self.assertIn(message, json.loads(answer)["error"]["message"])
+    status, _ = self._ask(
+        speech, json.dumps(ask), {"Content-Type": "text/plain"}
+    )
+    self.assertEqual(status, 400)
+    self.assertEqual(self._ask(speech, "[", {})[0], 400)
+    self.assertEqual(self._ask(speech, method="GET")[0], 405)
+    self.assertEmpty(self.asked)
+
+  def test_web_pages_of_other_sites(self):
+    port = self.server.server_port
+    for headers, status in (
+        ({"Origin": "https://example.com"}, 403),
+        ({"Origin": "null"}, 403),
+        ({"Origin": "https://example.com@localhost"}, 403),
+        ({"Host": "[bad]"}, 403),
+        ({"Host": f"example.com@localhost:{port}"}, 403),
+        ({"Host": f"LOCALHOST:{port}"}, 418),
+        ({"Host": f"evil.example:{port}"}, 403),
+        ({"Origin": "http://localhost:3000"}, 418),
+        ({"Host": f"localhost:{port}"}, 418),
+        ({"Host": f"[::1]:{port}"}, 418),
+    ):
+      with self.subTest(headers):
+        self.assertEqual(self._ask("/v1/x", "text", headers)[0], status)
+
+  def _raw(self, request: bytes) -> bytes:
+    address = ("127.0.0.1", self.server.server_port)
+    with socket.create_connection(address, timeout=20) as s:
+      s.sendall(request)
+      s.shutdown(socket.SHUT_WR)
+      return b"".join(iter(lambda: s.recv(65536), b""))
+
+  def test_wrong_lengths_do_not_reach_the_chat_server(self):
+    for head, status in (
+        (b"Content-Length: 2\r\nContent-Length: 1000", b"400"),
+        (b"Content-Length: 1000", b"400"),
+        (b"Content-Length: +2", b"400"),
+        (b"Content-Length: 999999999999", b"413"),
+        (b"Transfer-Encoding: chunked", b"413"),
+        (b"Transfer-Encoding:\r\nTransfer-Encoding: chunked", b"413"),
+        (b"Origin: http://localhost\r\nOrigin: https://a.com", b"403"),
+        (b"Host: localhost\r\nHost: a.com", b"403"),
+    ):
+      with self.subTest(head):
+        answer = self._raw(b"POST /v1/x HTTP/1.1\r\n" + head + b"\r\n\r\nhi")
+        self.assertStartsWith(answer, b"HTTP/1.1 " + status)
+        self.assertEqual(answer.count(b"HTTP/1.1"), 1)
+
+  def test_an_answer_that_is_cut_off_ends_the_connection(self):
+    answer = self._raw(
+        b"POST /v1/x HTTP/1.1\r\nContent-Length: 3\r\n\r\ncut"
+        b"GET /v1/models HTTP/1.1\r\n\r\n"
+    )
+    self.assertEndsWith(answer, b"\r\n\r\npart")
+
+  def test_failures_of_a_model(self):
+    body = {"model": "voice", "input": "Hi"}
+    for failure, status in (
+        (ValueError("bad"), 400),
+        (runners.Error("x"), 500),
+    ):
+      self.failure = failure
+      self.assertEqual(self._ask("/v1/audio/speech", body)[0], status)
+
+  def test_models_of_both_are_listed(self):
+    for server, expected in (
+        (self.server, ["chat", "ear", "voice", "brush"]),
+        (self._serve(None), ["ear", "voice", "brush"]),
+    ):
+      _, body = self._ask("/v1/models", method="GET", server=server)
+      self.assertEqual([m["id"] for m in json.loads(body)["data"]], expected)
+
+  def test_other_requests_go_to_the_chat_server(self):
+    answer = self._ask("/v1/x?y=1", "text", {"Authorization": "Bearer k"})
+    self.assertEqual(answer, (418, b"/v1/x?y=1 Bearer k text"))
+    status, _ = self._ask("/v1/x", "text", server=self._serve(None))
+    self.assertEqual(status, 404)
+
+  def test_a_stream_comes_as_it_is_made(self):
+    connection = http.client.HTTPConnection(
+        "127.0.0.1", self.server.server_port, timeout=20
+    )
+    self.addCleanup(connection.close)
+    connection.request("POST", "/v1/chat/completions", "stream")
+    answer = connection.getresponse()
+    self.assertEqual(answer.getheader("Content-Type"), "text/event-stream")
+    self.assertEqual(answer.read1(100), b"data: 0\n\n")
+    self.chat.go_on.set()
+    self.assertEqual(answer.read(), b"data: 1\n\ndata: 2\n\n")
+
+  def test_a_chat_server_that_is_gone(self):
+    self.chat.shutdown()
+    self.chat.server_close()
+    self.assertEqual(self._ask("/v1/x", "text")[0], 502)
+    self.assertEqual(self._ask("/v1/models", method="GET")[0], 502)
+
+
+if __name__ == "__main__":
+  absltest.main()

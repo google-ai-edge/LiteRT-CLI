@@ -31,6 +31,7 @@ from litert_cli.commands import lm_hf
 from litert_cli.commands import serve
 from litert_cli.core import constants
 from litert_cli.core import deps
+from litert_cli.core import runners
 
 
 class ServeTest(absltest.TestCase):
@@ -273,6 +274,49 @@ class ServeTest(absltest.TestCase):
     self.assertIn("--port", output)
     self.inspect_repo.assert_not_called()
     self.assertEmpty(self.calls)
+
+  def test_speech_models_get_a_server_in_front(self):
+    match = runners.Match("fake", runners.SPEECH, mock.Mock())
+    self.enterContext(
+        mock.patch.object(
+            runners,
+            "find",
+            side_effect=lambda m: match if m == "org/v" else None,
+        )
+    )
+    serve_media = self.enterContext(mock.patch.object(serve, "_serve_media"))
+    ensure = self.enterContext(mock.patch.object(serve.deps, "ensure_extra"))
+    output = self._run("org/v", "--host=0.0.0.0", "--port=8000")
+    self.assertIn("Models: org/v", output)
+    self.assertNotIn("coding agent", output)
+    serve_media.assert_called_once_with(
+        "0.0.0.0", 8000, {"org/v": match}, None, None
+    )
+    self.assertEmpty(self.calls)
+    ensure.assert_not_called()
+
+    self._run("org/v", self._file("small.litertlm"), "--accelerator=cpu")
+    host, port, media, accelerator, args = serve_media.call_args.args
+    self.assertEqual((host, port, accelerator), ("127.0.0.1", 9379, "cpu"))
+    self.assertEqual(list(media), ["org/v"])
+    self.assertEqual(
+        args(1234)[:5], ["serve", "--host", "127.0.0.1", "--port", "1234"]
+    )
+    self.assertEndsWith(args(1234)[-1], "serve-9379.json")
+    self.assertEqual({c[0] for c in self.calls}, {"import"})
+
+  def test_a_chat_server_does_not_stay_if_this_one_is_stopped(self):
+    process = mock.Mock()
+    process.poll.return_value = None
+    with (
+        mock.patch.object(serve.subprocess, "Popen", return_value=process),
+        mock.patch.object(
+            serve.socket, "create_connection", side_effect=KeyboardInterrupt
+        ),
+        self.assertRaises(KeyboardInterrupt),
+    ):
+      serve._start_chat_server(["serve"], 1)  # pylint: disable=protected-access
+    process.terminate.assert_called_once_with()
 
   def test_other_computers_can_connect_only_with_a_warning(self):
     self.assertIn("Warning: everyone", self._run("--host=0.0.0.0"))

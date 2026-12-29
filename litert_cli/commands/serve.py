@@ -17,16 +17,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import filecmp
+import functools
 import json
 import os
 import pathlib
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import threading
+import time
 from typing import Any
 
 import click
@@ -34,6 +38,9 @@ from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
 from litert_cli.core import constants
 from litert_cli.core import deps
+from litert_cli.core import media_server
+from litert_cli.core import runner_process
+from litert_cli.core import runners
 
 # In the names of .litertlm files that only run on certain chips or in browsers.
 _SPECIAL_BUILD = re.compile(
@@ -166,6 +173,81 @@ def _write_config(
   return str(path)
 
 
+def _free_port() -> int:
+  with socket.create_server(("127.0.0.1", 0)) as s:
+    return s.getsockname()[1]
+
+
+def _start_chat_server(
+    args: Sequence[str], port: int
+) -> subprocess.Popen[bytes]:
+  """Starts litert-lm and waits until it listens."""
+  process = subprocess.Popen([litert_lm(), *args])
+  try:
+    while process.poll() is None:
+      try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return process
+      except OSError:
+        time.sleep(0.1)
+  except BaseException:  # Also if this program is stopped here.
+    runner_process.end(process)
+    raise
+  raise click.ClickException(
+      f"`litert-lm serve` ended with exit code {process.returncode}."
+  )
+
+
+def _serve_media(
+    host: str,
+    port: int,
+    media: dict[str, runners.Match],
+    accelerator: str | None,
+    chat_args: Callable[[int], Sequence[str]] | None,
+) -> None:
+  """Serves speech and image models, with the chat server behind.
+
+  Args:
+    host: Address to listen on.
+    port: Port to listen on.
+    media: Runners of the models by name.
+    accelerator: Where to run the models, if the user has said so.
+    chat_args: Gives the arguments for litert-lm with a port, if there are chat
+      models.
+  """
+  processes = {m: runner_process.Process(m, accelerator) for m in media}
+  models = {m: media_server.Media(media[m].task, processes[m]) for m in media}
+  chat = None
+  # So that the processes end as well when this one is stopped.
+  signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+  try:
+    with media_server.Server(host, port, models, None) as server:
+      for name, process in processes.items():
+        click.echo(f"Loading {name}")
+        process.start()
+      if chat_args:
+        # Not earlier: others could take the port while models are loaded.
+        server.chat_port = _free_port()
+        chat = _start_chat_server(chat_args(server.chat_port), server.chat_port)
+        # Without this server there is none, as if it ran alone.
+        threading.Thread(
+            target=lambda: (chat.wait(), server.shutdown()), daemon=True
+        ).start()
+      click.echo("Ready")
+      server.serve_forever()
+      sys.exit(chat.returncode if chat else 0)
+  except runners.Error as e:
+    raise click.ClickException(str(e)) from e
+  except KeyboardInterrupt:
+    sys.exit(130)
+  finally:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # Do not stop half way.
+    for process in processes.values():
+      process.close()
+    if chat:
+      runner_process.end(chat)
+
+
 def _imported_models() -> list[str]:
   folder = pathlib.Path(lm_hf.imported_path("x")).parents[1]
   return sorted(p.parent.name for p in folder.glob("*/model.litertlm"))
@@ -275,7 +357,6 @@ def prepare_model(reference: str) -> str:
         " silicon; elsewhere LiteRT-LM decides."
     ),
 )
-@deps.require_extra("lm")
 def serve_cmd(
     models: tuple[str, ...],
     host: str,
@@ -283,7 +364,7 @@ def serve_cmd(
     context_window: int | None,
     accelerator: str | None,
 ) -> None:
-  """Serves language models with an OpenAI-compatible API.
+  """Serves models with an OpenAI-compatible API.
 
   MODEL is the name of a model in `litert lm list`, a .litertlm file, or a
   Hugging Face repo id with a .litertlm file, which is downloaded once. Without
@@ -292,16 +373,28 @@ def serve_cmd(
   This prepares the models and then runs `litert-lm serve`. One request is
   answered at a time; others wait. A model is loaded by its first request.
 
+  Speech and image models that a runner knows can be served as well, alone or
+  with language models (experimental). Each has a process of its own.
+
   Examples:
 
     $ litert serve litert-community/gemma-4-E2B-it-litert-lm
 
     $ litert serve ./my_model.litertlm --context-window 32768
+
+    $ litert serve litert-community/whisper-tiny litert-community/Kokoro-82M
   """
   _check_address(host, port)
-  names = [prepare_model(m) for m in models]
+  media = {m: match for m in models if (match := runners.find(m))}
+  chat_models = [m for m in models if m not in media]
+  has_chat = bool(chat_models) or not media
+  if has_chat:
+    deps.ensure_extra("lm")
+  names = [prepare_model(m) for m in chat_models]
   lm_device.warn_if_missing(accelerator)
-  on_gpu = [] if accelerator else lm_device.choose(names or _imported_models())
+  on_gpu = []
+  if has_chat and not accelerator:
+    on_gpu = lm_device.choose(names or _imported_models())
   if host not in _LOOPBACK:
     click.secho(
         f"Warning: everyone who can reach {host}:{port} can use the models.",
@@ -310,10 +403,12 @@ def serve_cmd(
     )
   address = f"[{host}]" if ":" in host else host
   url = f"http://{address}:{port}"
-  if names:
-    click.echo(f"Models: {', '.join(names)}")
+  if names or media:
+    click.echo(f"Models: {', '.join([*names, *media])}")
   click.echo(f"API: {url}/v1")
-  if context_window:
+  if not has_chat:
+    pass
+  elif context_window:
     connect = "litert connect opencode --output opencode.json"
     if names:
       connect += f" --model {names[0]}"
@@ -327,9 +422,18 @@ def serve_cmd(
         " default is often too short for its first message."
     )
   sys.stdout.flush()
-  command = ["serve", "--host", host, "--port", str(port)]
-  values = {"max_num_tokens": context_window, "backend": accelerator}
-  values = {k: v for k, v in values.items() if v}
-  if values or on_gpu:
-    command += ["--config", _write_config(names, values, port, on_gpu)]
-  run_litert_lm(command)
+
+  def chat_args(chat_host: str, chat_port: int) -> list[str]:
+    command = ["serve", "--host", chat_host, "--port", str(chat_port)]
+    values = {"max_num_tokens": context_window, "backend": accelerator}
+    values = {k: v for k, v in values.items() if v}
+    if values or on_gpu:
+      # By the public port, so that every start writes the same file.
+      command += ["--config", _write_config(names, values, port, on_gpu)]
+    return command
+
+  if media:  # Then the chat server is behind the other one.
+    chat = functools.partial(chat_args, "127.0.0.1") if has_chat else None
+    _serve_media(host, port, media, accelerator, chat)
+  else:
+    run_litert_lm(chat_args(host, port))

@@ -1,0 +1,380 @@
+# Copyright 2026 The LiteRT CLI Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
+"""HTTP server of `litert serve` for speech and image models.
+
+It answers three routes of the OpenAI API itself and hands everything else to
+`litert-lm serve`, which runs behind it for chat models:
+
+- POST /v1/audio/transcriptions
+- POST /v1/audio/speech
+- POST /v1/images/generations
+
+GET /v1/models lists the models of both.
+"""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Mapping
+import email.message
+import http.client
+import http.server
+import ipaddress
+import json
+import re
+import socket
+import time
+from typing import Any
+import urllib.parse
+
+from litert_cli.core import runner_process
+from litert_cli.core import runners
+
+_ROUTES = {
+    "/v1/audio/transcriptions": runners.TRANSCRIPTION,
+    "/v1/audio/speech": runners.SPEECH,
+    "/v1/images/generations": runners.IMAGE,
+}
+_MAX_BODY = 200 * 1024 * 1024
+_MAX_IMAGES = 4
+# Headers that belong to one connection only.
+_HOP_HEADERS = frozenset(
+    ("connection", "host", "keep-alive", "transfer-encoding")
+)
+
+
+def _parse_form(content_type: str, body: bytes) -> dict[str, bytes]:
+  """Returns the fields of a multipart/form-data body."""
+  header = email.message.Message()
+  header["content-type"] = content_type
+  boundary = header.get_param("boundary")
+  if header.get_content_type() != "multipart/form-data" or not boundary:
+    raise ValueError("Send the sound file as multipart/form-data.")
+  fields = {}
+  for part in (b"\r\n" + body).split(b"\r\n--" + str(boundary).encode())[1:]:
+    head, separator, data = part.partition(b"\r\n\r\n")
+    if not separator:
+      continue
+    about = email.message_from_bytes(head.strip() + b"\r\n\r\n")
+    name = about.get_param("name", header="content-disposition")
+    if name:
+      fields[str(name)] = data
+  return fields
+
+
+def _only(fields: Mapping[str, Any], name: str, *allowed: Any) -> Any:
+  """Returns a field that is missing or has one of the allowed values."""
+  value = fields.get(name)
+  if value is not None and (value not in allowed or isinstance(value, bool)):
+    raise ValueError(
+        f"{name} can only be {' or '.join(map(str, allowed))}, not {value!r}."
+    )
+  return value
+
+
+def _text(fields: Mapping[str, Any], name: str) -> str:
+  value = fields.get(name)
+  if not isinstance(value, str) or not value.strip():
+    raise ValueError(f"{name} is missing.")
+  return value
+
+
+def _names(fields: Mapping[str, Any], *names: str) -> dict[str, str]:
+  """Returns the fields that are there, which must be text."""
+  found = {k: fields[k] for k in names if fields.get(k) not in (None, "")}
+  for name, value in found.items():
+    if not isinstance(value, str):
+      raise ValueError(f"{name} must be text.")
+  return found
+
+
+def _number(
+    fields: Mapping[str, Any], name: str, low: int, high: int
+) -> int | None:
+  """Returns a whole number, or None if it is missing."""
+  value = fields.get(name)
+  if value is None:
+    return None
+  if type(value) is not int or not low <= value <= high:
+    raise ValueError(f"{name} must be a number from {low} to {high}.")
+  return value
+
+
+def _is_local(host: str | None) -> bool:
+  """Returns whether a host name can only be this machine."""
+  if not host:
+    return False
+  host = host.lower()
+  if host == "localhost" or host.endswith(".localhost"):
+    return True
+  try:
+    return ipaddress.ip_address(host).is_loopback
+  except ValueError:
+    return False
+
+
+def _host_of(url: str) -> str | None:
+  """Returns the host name if the URL has nothing else but a port."""
+  try:
+    parts = urllib.parse.urlsplit(url)
+    parts.port  # Raises if it is wrong.  # pylint: disable=pointless-statement
+  except ValueError:
+    return None
+  if "@" in parts.netloc or parts.path or parts.query or parts.fragment:
+    return None
+  return parts.hostname
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+  """Answers one connection."""
+
+  protocol_version = "HTTP/1.1"
+  server: Server
+
+  def _send(self, status: int, content_type: str, body: bytes) -> None:
+    self.send_response(status)
+    self.send_header("Content-Type", content_type)
+    self.send_header("Content-Length", str(len(body)))
+    self.end_headers()
+    if self.command != "HEAD":
+      self.wfile.write(body)
+
+  def _send_json(self, value: Any, status: int = 200) -> None:
+    self._send(status, "application/json", json.dumps(value).encode())
+
+  def _fail(self, status: int, message: str) -> None:
+    kind = "invalid_request_error" if status < 500 else "server_error"
+    self._send_json({"error": {"message": message, "type": kind}}, status)
+
+  def _handle(self) -> None:
+    """Answers one request."""
+    body = self._body()
+    if body is None:
+      self.close_connection = True  # The rest of the request is not read.
+      return
+    path = self.path.partition("?")[0]
+    if path in _ROUTES:
+      if self.command == "POST":
+        self._answer(path, body)
+      elif self.command == "OPTIONS" and self.server.chat_port:
+        self._forward(body)
+      else:
+        self._fail(405, "Use POST.")
+    elif path == "/v1/models" and self.command == "GET":
+      self._list_models()
+    elif self.server.chat_port:
+      self._forward(body)
+    else:
+      self._fail(404, f"There is no chat model on this server for {path}.")
+
+  def _body(self) -> bytes | None:
+    """Returns the body of a request, or None after refusing the request."""
+    # No key is checked, so keep out the web pages that a browser shows: those
+    # of other sites, and those that use a name of their own for this machine.
+    origins = self.headers.get_all("Origin") or []
+    if len(origins) > 1 or not all(_is_local(_host_of(o)) for o in origins):
+      self._fail(403, "Web pages of other sites cannot use this server.")
+      return None
+    hosts = self.headers.get_all("Host") or []
+    if self.server.is_local and (
+        len(hosts) > 1 or not all(_is_local(_host_of(f"//{h}")) for h in hosts)
+    ):
+      self._fail(403, f"This server is not {', '.join(hosts)}.")
+      return None
+    sizes = self.headers.get_all("Content-Length") or ["0"]
+    if len(sizes) > 1 or not re.fullmatch("[0-9]{1,18}", sizes[0]):
+      self._fail(400, "Content-Length is wrong.")
+      return None
+    size = int(sizes[0])
+    if size > _MAX_BODY or self.headers.get_all("Transfer-Encoding"):
+      self._fail(413, "The request is too large or has no Content-Length.")
+      return None
+    body = self.rfile.read(size)
+    if len(body) < size:
+      self._fail(400, "The request is not complete.")
+      return None
+    return body
+
+  do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = do_HEAD = _handle
+
+  def _answer(self, path: str, body: bytes) -> None:
+    """Answers a request for a speech or image model."""
+    kind = self.headers.get("Content-Type") or ""
+    try:
+      if _ROUTES[path] == runners.TRANSCRIPTION:
+        form = _parse_form(kind, body)
+        audio = form.pop("file", None)
+        fields = {k: v.decode("utf-8") for k, v in form.items()}
+      else:
+        if self.headers.get_content_type() != "application/json":
+          raise ValueError("Send JSON with Content-Type: application/json.")
+        fields, audio = json.loads(body), None
+        if not isinstance(fields, dict):
+          raise ValueError("The body is not a JSON object.")
+      model = self.server.media.get(_text(fields, "model"))
+      if model is None or model.task != _ROUTES[path]:
+        self._fail(
+            404, f"No model {fields['model']!r} on this server for {path}."
+        )
+        return
+      if model.task == runners.TRANSCRIPTION:
+        self._transcribe(model, fields, audio)
+      elif model.task == runners.SPEECH:
+        self._speak(model, fields)
+      else:
+        self._draw(model, fields)
+    except ValueError as e:  # Also wrong JSON and text that is not UTF-8.
+      self._fail(400, str(e))
+    except runners.Error as e:
+      self._fail(500, str(e))
+
+  def _transcribe(
+      self, model: Media, fields: Mapping[str, str], audio: bytes | None
+  ) -> None:
+    if not audio:
+      raise ValueError("file is missing.")
+    form = _only(fields, "response_format", "json", "text")
+    _only(fields, "stream", "false")
+    options = _names(fields, "language")
+    text = model.process.run(runners.Inputs(audio=audio, options=options)).text
+    if form == "text":
+      self._send(200, "text/plain; charset=utf-8", f"{text}\n".encode())
+    else:
+      self._send_json({"text": text})
+
+  def _speak(self, model: Media, fields: Mapping[str, Any]) -> None:
+    _only(fields, "response_format", "wav")
+    _only(fields, "speed", 1)
+    _only(fields, "stream_format", "audio")
+    options = _names(fields, "voice", "language")
+    inputs = runners.Inputs(text=_text(fields, "input"), options=options)
+    self._send(200, "audio/wav", model.process.run(inputs).audio)
+
+  def _draw(self, model: Media, fields: Mapping[str, Any]) -> None:
+    """Answers with one or more pictures."""
+    _only(fields, "response_format", "b64_json")
+    _only(fields, "output_format", "png")
+    count = _number(fields, "n", 1, _MAX_IMAGES) or 1
+    options = {
+        "seed": _number(fields, "seed", 0, 2**31 - 1 - _MAX_IMAGES),
+        "steps": _number(fields, "steps", 1, 1000),
+    }
+    options = {k: v for k, v in options.items() if v is not None}
+    size = fields.get("size")
+    if size and size != "auto":
+      match = re.fullmatch("([1-9][0-9]{0,4})x([1-9][0-9]{0,4})", str(size))
+      if not match:
+        raise ValueError(f"size must be like 512x512, not {size!r}.")
+      options.update(width=int(match[1]), height=int(match[2]))
+    images = []
+    for i in range(count):
+      if i:
+        options = {**options, "seed": options.get("seed", 0) + 1}
+      inputs = runners.Inputs(text=_text(fields, "prompt"), options=options)
+      image = model.process.run(inputs).image
+      images.append({"b64_json": base64.b64encode(image).decode("ascii")})
+    self._send_json({"created": int(time.time()), "data": images})
+
+  def _list_models(self) -> None:
+    """Lists the models of both servers."""
+    models = []
+    if self.server.chat_port:
+      connection = http.client.HTTPConnection(
+          "127.0.0.1", self.server.chat_port
+      )
+      try:
+        connection.request("GET", "/v1/models")
+        models = json.loads(connection.getresponse().read())["data"]
+      except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
+        self._fail(502, f"The chat server does not answer: {e}")
+        return
+      finally:
+        connection.close()
+    models += [
+        {"id": name, "object": "model", "created": 0, "owned_by": "litert"}
+        for name in self.server.media
+    ]
+    self._send_json({"object": "list", "data": models})
+
+  def _forward(self, body: bytes) -> None:
+    """Hands a request to the chat server and its answer back as it comes."""
+    headers = {
+        k: v
+        for k, v in self.headers.items()
+        if k.lower() not in _HOP_HEADERS and k.lower() != "content-length"
+    }
+    connection = http.client.HTTPConnection("127.0.0.1", self.server.chat_port)
+    try:
+      try:
+        connection.request(self.command, self.path, body or None, headers)
+        answer = connection.getresponse()
+      except (OSError, http.client.HTTPException) as e:
+        self._fail(502, f"The chat server does not answer: {e}")
+        return
+      self.send_response_only(answer.status, answer.reason)
+      for name, value in answer.getheaders():
+        if name.lower() not in _HOP_HEADERS:
+          self.send_header(name, value)
+      if answer.getheader("Content-Length") is None:
+        self.send_header("Connection", "close")  # Marks the end.
+        self.close_connection = True
+      self.end_headers()
+      try:
+        while piece := answer.read1(65536):
+          self.wfile.write(piece)
+          self.wfile.flush()
+        if answer.length:  # The chat server has ended in the middle.
+          self.close_connection = True
+      except (OSError, http.client.HTTPException):
+        self.close_connection = True  # One of the two is gone.
+    finally:
+      connection.close()  # The chat server stops if the client has left.
+
+
+class Media:
+  """A speech or image model of the server."""
+
+  def __init__(self, task: str, process: runner_process.Process):
+    self.task = task
+    self.process = process
+
+
+class Server(http.server.ThreadingHTTPServer):
+  """The server. Listens once it is made."""
+
+  daemon_threads = True
+
+  def __init__(
+      self,
+      host: str,
+      port: int,
+      media: Mapping[str, Media],
+      chat_port: int | None,
+  ):
+    """Makes a server.
+
+    Args:
+      host: Address to listen on.
+      port: Port to listen on.
+      media: The speech and image models by name.
+      chat_port: Port of `litert-lm serve` on this machine, if it runs. Can be
+        set later.
+    """
+    self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    self.media = media
+    self.chat_port = chat_port
+    self.is_local = _is_local(host)
+    super().__init__((host, port), _Handler)
