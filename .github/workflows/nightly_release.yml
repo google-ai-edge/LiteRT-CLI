@@ -28,16 +28,23 @@ on:
     - cron: '0 7 * * *'
       timezone: 'America/Los_Angeles'
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: false
 
 jobs:
   build-nightly:
     name: Build and Release Python Wheel Nightly
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
@@ -116,6 +123,47 @@ jobs:
           name: litert-cli-nightly-wheel
           path: ./dist
 
+      - name: Validate distributions and extract metadata BEFORE GCP auth
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import email, glob, json, os, re, sys, tarfile, zipfile
+          files = sorted(glob.glob("dist/**/*.whl", recursive=True) + glob.glob("dist/**/*.tar.gz", recursive=True))
+          if not files:
+            sys.exit("ERROR: no .whl or .tar.gz distributions found in dist/")
+          pairs = {}
+          for path in files:
+            if path.endswith(".whl"):
+              with zipfile.ZipFile(path) as zf:
+                metas = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+                if len(metas) != 1:
+                  sys.exit(f"ERROR: expected 1 METADATA in {path}, found {len(metas)}")
+                msg = email.message_from_bytes(zf.read(metas[0]))
+            else:
+              with tarfile.open(path, "r:gz") as tf:
+                infos = [
+                    m for m in tf.getmembers()
+                    if m.isfile() and len(m.name.strip("/").split("/")) == 2 and m.name.endswith("/PKG-INFO")
+                ]
+                if len(infos) != 1:
+                  sys.exit(f"ERROR: expected 1 top-level PKG-INFO in {path}, found {len(infos)}")
+                msg = email.message_from_bytes(tf.extractfile(infos[0]).read())
+            pkg = re.sub(r"[-_.]+", "-", (msg["Name"] or "").strip()).lower()
+            ver = (msg["Version"] or "").strip()
+            if not pkg or not ver:
+              sys.exit(f"ERROR: missing Name or Version metadata in {path}")
+            if pkg in pairs and pairs[pkg] != ver:
+              sys.exit(f"ERROR: version mismatch for {pkg}: {pairs[pkg]} vs {ver}")
+            pairs[pkg] = ver
+          pkgs = [{"name": k, "version": pairs[k]} for k in sorted(pairs)]
+          out_file = os.path.join(os.environ["RUNNER_TEMP"], "exit-gate-packages.json")
+          with open(out_file, "w", encoding="utf-8") as fh:
+            json.dump(pkgs, fh)
+          print(f"Validated {len(pkgs)} distribution(s):", pkgs)
+          PY
+
       - name: Authenticate to Google Cloud (OSS Exit Gate)
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
@@ -124,84 +172,71 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
-      - name: Clean up failed staging attempt for this exact version (if any)
+      - name: Clean colliding staged versions and obtain OAuth token
+        id: ar_prep
+        shell: bash
+        env:
+          AR_PROJECT: oss-exit-gate-prod
+          AR_LOCATION: us
+          AR_REPO: litert-cli--pypi
         run: |
-          python3 - <<'PY'
-          import email, glob, re, subprocess, tarfile, zipfile
-          seen = set()
-          for f in sorted(glob.glob("dist/**/*.whl", recursive=True) + glob.glob("dist/**/*.tar.gz", recursive=True)):
-            try:
-              if f.endswith(".whl"):
-                with zipfile.ZipFile(f) as zf:
-                  meta = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")][0]
-                  msg = email.message_from_bytes(zf.read(meta))
-              else:
-                with tarfile.open(f) as tf:
-                  info = [m for m in tf.getmembers() if m.name.endswith("/PKG-INFO") or m.name == "PKG-INFO"][0]
-                  msg = email.message_from_bytes(tf.extractfile(info).read())
-              pkg = re.sub(r"[-_.]+", "-", msg["Name"].strip()).lower()
-              ver = msg["Version"].strip()
-            except Exception:
-              continue
-            if (pkg, ver) in seen:
-              continue
-            seen.add((pkg, ver))
-            if subprocess.run([
-                "gcloud", "artifacts", "versions", "describe", ver,
-                f"--package={pkg}", "--project=oss-exit-gate-prod", "--location=us", "--repository=litert-cli--pypi"
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-              subprocess.run([
-                  "gcloud", "artifacts", "versions", "delete", ver,
-                  f"--package={pkg}", "--project=oss-exit-gate-prod", "--location=us", "--repository=litert-cli--pypi", "--quiet"
-              ], check=False)
-          PY
+          set -euo pipefail
+          umask 077
+          while IFS=$'\t' read -r pkg_name pkg_ver; do
+            if gcloud artifacts versions describe "${pkg_ver}" \
+                --project="${AR_PROJECT}" \
+                --location="${AR_LOCATION}" \
+                --repository="${AR_REPO}" \
+                --package="${pkg_name}" >/dev/null 2>&1; then
+              echo "Deleting colliding staged version ${pkg_name}@${pkg_ver} from ${AR_REPO}..."
+              gcloud artifacts versions delete "${pkg_ver}" \
+                --project="${AR_PROJECT}" \
+                --location="${AR_LOCATION}" \
+                --repository="${AR_REPO}" \
+                --package="${pkg_name}" \
+                --quiet
+            fi
+          done < <(jq -r '.[] | "\(.name)\t\(.version)"' "${RUNNER_TEMP}/exit-gate-packages.json")
 
-      - name: Stage to OSS Exit Gate and upload manifest
+          token="$(gcloud auth print-access-token)"
+          if [ -z "${token}" ]; then
+            echo "ERROR: failed to obtain OAuth access token" >&2
+            exit 1
+          fi
+          echo "::add-mask::${token}"
+          echo "oauth_token=${token}" >> "${GITHUB_OUTPUT}"
+
+      - name: Stage distributions to OSS Exit Gate Artifact Registry
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://us-python.pkg.dev/oss-exit-gate-prod/litert-cli--pypi/
+          user: oauth2accesstoken
+          password: ${{ steps.ar_prep.outputs.oauth_token }}
+          packages-dir: dist/
+          attestations: false
+          skip-existing: false
+
+      - name: Upload OSS Exit Gate release manifest
+        shell: bash
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          MANIFEST_BUCKET: gs://oss-exit-gate-prod-projects-bucket/litert-cli/pypi/manifests
         run: |
-          python3 -m pip install --upgrade pip twine
-          TWINE_PASSWORD="$(gcloud auth print-access-token)"
-          echo "::add-mask::${TWINE_PASSWORD}"
-          python3 -m twine upload \
-            --repository-url "https://us-python.pkg.dev/oss-exit-gate-prod/litert-cli--pypi/" \
-            -u oauth2accesstoken \
-            -p "${TWINE_PASSWORD}" \
-            dist/*.whl
-          python3 - dist/*.whl <<'PY'
-          import email, json, re, sys, tarfile, zipfile
-          pairs = set()
-          for path in sys.argv[1:]:
-            if path.endswith(".whl"):
-              with zipfile.ZipFile(path) as zf:
-                for name in zf.namelist():
-                  if name.endswith(".dist-info/METADATA"):
-                    msg = email.message_from_bytes(zf.read(name))
-                    pkg = re.sub(r"[-_.]+", "-", msg["Name"].strip()).lower()
-                    pairs.add((pkg, msg["Version"].strip()))
-                    break
-            elif path.endswith(".tar.gz"):
-              with tarfile.open(path, "r:gz") as tf:
-                for member in tf.getmembers():
-                  if member.name.endswith("/PKG-INFO") and member.name.count("/") == 1:
-                    f = tf.extractfile(member)
-                    if f is not None:
-                      msg = email.message_from_bytes(f.read())
-                      pkg = re.sub(r"[-_.]+", "-", msg["Name"].strip()).lower()
-                      pairs.add((pkg, msg["Version"].strip()))
-                    break
-          if not pairs:
-            raise SystemExit("ERROR: No .whl/.tar.gz package metadata found for manifest.json")
-          manifest = {
-              "publish_all": False,
-              "publishing_groups": [{
-                  "packages": [{"name": pkg, "version": ver} for pkg, ver in sorted(pairs)]
-              }],
-          }
-          with open("manifest.json", "w", encoding="utf-8") as fh:
-            json.dump(manifest, fh, indent=2)
-            fh.write("\n")
-          PY
-          gcloud storage cp manifest.json \
-            "gs://oss-exit-gate-prod-projects-bucket/litert-cli/pypi/manifests/manifest-${{ github.run_id }}-${{ github.run_attempt }}.json"
+          set -euo pipefail
+          umask 077
+          manifest_path="${RUNNER_TEMP}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          trap 'rm -f "${manifest_path}" "${RUNNER_TEMP}/exit-gate-packages.json"' EXIT INT TERM
+          jq -n --slurpfile pkgs "${RUNNER_TEMP}/exit-gate-packages.json" '{
+            publish_all: false,
+            publishing_groups: [
+              {
+                packages: $pkgs[0]
+              }
+            ]
+          }' > "${manifest_path}"
+          gcloud storage cp --if-generation-match=0 "${manifest_path}" \
+            "${MANIFEST_BUCKET}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
 
   test-after-publish:
     needs: publish-nightly
