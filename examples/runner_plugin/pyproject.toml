@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "litert-wav2vec2-runner"
+version = "0.1.0"
+description = "Example: a runner for LiteRT CLI in a package of its own."
+requires-python = ">=3.11"
+# LiteRT comes with LiteRT CLI, as the nightly or the stable package.
+dependencies = ["huggingface_hub", "numpy"]
+
+# This is all that LiteRT CLI needs to find the runner.
+[project.entry-points."litert_cli.runners"]
+wav2vec2 = "wav2vec2_runner:Wav2Vec2Runner"
+
+[tool.setuptools]
+py-modules = ["wav2vec2_runner"]

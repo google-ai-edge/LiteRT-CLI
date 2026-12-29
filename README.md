@@ -769,3 +769,40 @@ curl http://127.0.0.1:9379/v1/chat/completions \
     first request, and asking for another model replaces it.
 *   Only programs on the same machine can connect. With `--host 0.0.0.0` others
     can as well, and no key is checked.
+
+### 18. Speech and image models (experimental)
+
+A *runner* runs models that are neither `.tflite` files nor chat models. LiteRT
+CLI comes with one for LiteRT Omni. It is a preview: it needs the program
+`litert-omni-stdio`, which is not released yet.
+
+```bash
+# Speech to text
+litert run litert-community/whisper-tiny --input speech.wav
+
+# Text to speech, written to speech.wav
+litert run litert-community/Kokoro-82M --prompt "Hello!" \
+  --model-params voice=af_heart
+
+# A picture
+litert run litert-community/Bonsai-Image-ternary-4B --prompt "A red fox" \
+  --model-params width=512 --model-params height=512 --output fox.png
+
+# All of them and a chat model on one server
+litert serve litert-community/gemma-4-E2B-it-litert-lm \
+  litert-community/whisper-tiny litert-community/Kokoro-82M
+```
+
+The server answers `/v1/audio/transcriptions`, `/v1/audio/speech` (WAV) and
+`/v1/images/generations` (PNG as `b64_json`) of the OpenAI API. Each of these
+models has a process of its own.
+
+A package can add a runner for other models, without a change to LiteRT CLI. It
+has a class with two methods, `match` and `load`, and names it in the entry
+point group `litert_cli.runners`. See `examples/runner_plugin` for one that runs
+two `.tflite` files:
+
+```bash
+pip install ./examples/runner_plugin
+litert run litert-community/wav2vec2-base-960h-LiteRT --input speech.wav
+```
