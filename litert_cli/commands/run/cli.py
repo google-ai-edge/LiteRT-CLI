@@ -97,9 +97,9 @@ from litert_cli.core import utils
 
           10. Run a speech or image model that a runner knows (experimental):
 
-            $ litert run ORG/SPEECH_TO_TEXT_MODEL --input speech.wav
+            $ litert run litert-community/whisper-tiny --input speech.wav
 
-            $ litert run ORG/IMAGE_MODEL --prompt "A red fox" --output fox.png
+            $ litert run litert-community/Kokoro-82M --prompt "Hello!"
         """),
 )
 @click.argument("model", type=str)

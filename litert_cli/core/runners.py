@@ -46,7 +46,7 @@ IMAGE = "image"  # Text to a picture.
 TASKS = (TRANSCRIPTION, SPEECH, IMAGE)
 
 # Runners of LiteRT CLI itself, as "module:class" by name.
-_BUILTIN: dict[str, str] = {}
+_BUILTIN = {"omni": "litert_cli.core.omni:OmniRunner"}
 
 
 @dataclasses.dataclass(frozen=True)
