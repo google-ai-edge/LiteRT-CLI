@@ -26,6 +26,7 @@ import click
 
 from ..core import constants
 from ..core import models as core_models
+from . import lm_store
 
 
 @click.command(
@@ -35,6 +36,38 @@ from ..core import models as core_models
 @click.argument("model_ref", required=False)
 def list_cmd(model_ref: str | None) -> None:
   """Lists managed models. If MODEL_REF is provided, shows detailed contents."""
+  if model_ref:
+    folder = core_models.ref_dir_name(model_ref)
+    managed = pathlib.Path(constants.LITERT_MODELS_CACHE_DIR) / (folder or "")
+    model = lm_store.find(model_ref)
+    if model and not managed.is_dir():
+      _show_language_model(model)
+      return
+  _list_managed(model_ref)
+  models = [] if model_ref else lm_store.find_all()
+  if models:
+    click.echo("Language models (`litert run`, `litert serve`):")
+    width = max(len(m.name) for m in models)
+    for model in models:
+      click.echo(
+          f"  {click.style(model.name.ljust(width), fg='green', bold=True)}"
+          f"  {lm_store.format_size(model.size):>8}"
+      )
+
+
+def _show_language_model(model: lm_store.Model) -> None:
+  click.echo(
+      "Details for language model:"
+      f" {click.style(model.name, fg='green', bold=True)}"
+  )
+  click.echo(f"  Folder: {model.path.parent}")
+  for item in sorted(model.path.parent.iterdir()):
+    size = lm_store.format_size(item.stat().st_size)
+    click.echo(f"  - {item.name} ({size})")
+
+
+def _list_managed(model_ref: str | None) -> None:
+  """Lists the models in the cache of LiteRT CLI, or the contents of one."""
   cache_dir = pathlib.Path(constants.LITERT_MODELS_CACHE_DIR)
 
   if not cache_dir.exists() or not cache_dir.is_dir():

@@ -20,16 +20,17 @@ from __future__ import annotations
 import shutil
 
 import click
+from litert_cli.commands import lm_store
 from litert_cli.core import models
 
 
-@click.command(
-    "delete", help="Delete a managed model from the centralized cache."
-)
+@click.command("delete", help="Delete a model of `litert list`.")
 @click.argument("ref")
 @click.option("--yes", "-y", is_flag=True, help="Do not ask for confirmation.")
 def delete_cmd(ref: str, yes: bool) -> None:
-  """Deletes a managed model from the centralized cache.
+  """Deletes a managed model from the centralized cache, or a language model.
+
+  If both have the name, only the first is deleted.
 
   Args:
     ref: The model reference to delete.
@@ -44,6 +45,10 @@ def delete_cmd(ref: str, yes: bool) -> None:
   cache_path = models.cache_dir_for_ref(ref)
 
   if not cache_path.exists() or not cache_path.is_dir():
+    model = lm_store.find(ref)
+    if model:
+      _delete_language_model(model, yes)
+      return
     raise click.ClickException(f"Model reference '{ref}' not found in cache.")
 
   if not yes:
@@ -56,3 +61,19 @@ def delete_cmd(ref: str, yes: bool) -> None:
     click.secho(f"Successfully deleted model '{ref}' from cache.", fg="green")
   except OSError as e:
     raise click.ClickException(f"Failed to delete model: {e}") from e
+
+
+def _delete_language_model(model: lm_store.Model, yes: bool) -> None:
+  """Deletes a language model, after asking unless `yes`."""
+  size = lm_store.format_size(model.size)
+  if not yes and not click.confirm(
+      f"Are you sure you want to delete the language model '{model.name}'"
+      f" ({size})?"
+  ):
+    click.echo("Aborted.")
+    return
+  try:
+    lm_store.delete(model)
+  except OSError as e:
+    raise click.ClickException(f"Failed to delete model: {e}") from e
+  click.secho(f"Deleted language model '{model.name}' ({size}).", fg="green")

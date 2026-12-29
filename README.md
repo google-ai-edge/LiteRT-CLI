@@ -334,7 +334,8 @@ Variable                                     | Description
     `litert lm`, and the downloaded binaries, plus the LiteRT CLI directory on
     a connected Android device. It asks for confirmation; pass `-y` to skip it.
     Use it to free disk space, or as a last resort for issues like an NPU
-    library version mismatch.
+    library version mismatch. The language models of `litert run` and `litert
+    serve` are in `~/.litert-lm` and stay; delete them with `litert delete`.
 
 --------------------------------------------------------------------------------
 
@@ -611,7 +612,7 @@ litert import ./my_model_dir --model-ref my_model --hf-id my_org_name/my_model
 ### 10. List managed models
 
 ```bash
-# List all managed models
+# List all managed models, and the language models of `litert run`
 litert list
 
 # Show detailed contents of a specific model using model reference.
@@ -622,6 +623,7 @@ litert list my_model
 
 ```bash
 # Delete a model from cache (asks for confirmation; -y skips it)
+# Language models take gigabytes; this frees the space
 litert delete my_model -y
 ```
 
