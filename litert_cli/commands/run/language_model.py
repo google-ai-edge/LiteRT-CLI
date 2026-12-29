@@ -89,6 +89,11 @@ def run(
     click.ClickException: If the model cannot be run.
   """
   wrong = sorted(set(parameters) - _PARAMETERS)
+  if wrong and lm_hf.looks_like_hf_repo(reference):
+    raise click.UsageError(
+        f"No runner knows {reference}, and {', '.join(wrong)} is not for"
+        " language models."
+    )
   if wrong:
     raise click.UsageError(
         f"{', '.join(wrong)}: not for language models. They have --prompt and one of"

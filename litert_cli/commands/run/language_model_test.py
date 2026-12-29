@@ -149,6 +149,8 @@ class LanguageModelTest(absltest.TestCase):
     for option in ("--gpu", "--accelerator=gpu"):
       self.assertIn("Choose one", self._run(path, option, "--cpu", code=2))
     self.assertIn("is empty", self._run(path, "--prompt=", code=2))
+    output = self._run("org/speech", "--input=a.wav", code=2)
+    self.assertIn("No runner knows org/speech, and --input", output)
     self.litert_lm.assert_not_called()
 
   def test_other_models_are_as_before(self):

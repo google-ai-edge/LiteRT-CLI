@@ -94,6 +94,12 @@ from litert_cli.core import utils
             $ litert run litert-community/gemma-4-E2B-it-litert-lm
 
             $ litert run model.litertlm --prompt "What is the capital of France?"
+
+          10. Run a speech or image model that a runner knows (experimental):
+
+            $ litert run ORG/SPEECH_TO_TEXT_MODEL --input speech.wav
+
+            $ litert run ORG/IMAGE_MODEL --prompt "A red fox" --output fox.png
         """),
 )
 @click.argument("model", type=str)
@@ -110,7 +116,15 @@ from litert_cli.core import utils
 )
 @click.option(
     "--prompt",
-    help="Text for a language model. Without it, a chat starts.",
+    help=(
+        "Text for a language model, or what a model should say or draw. Without"
+        " it, a language model starts a chat."
+    ),
+)
+@click.option(
+    "--output",
+    type=click.Path(dir_okay=False),
+    help="File for speech or a picture that the model makes.",
 )
 @click.option(
     "--model-params",
@@ -193,6 +207,7 @@ def run_cmd(
     model: str,
     inputs: Sequence[str],
     prompt: str | None,
+    output: str | None,
     model_params: Sequence[str],
     model_help: bool,
     target: str,
@@ -212,7 +227,8 @@ def run_cmd(
     ctx: Click context.
     model: Path to the LiteRT model (.tflite), or a language model.
     inputs: Tuple of input assignments (e.g., 'name=value' or just 'value').
-    prompt: Text for a language model.
+    prompt: Text for a language, speech or image model.
+    output: File for what a speech or image model makes.
     model_params: Model specific parameters.
     model_help: Show help specific to the matched model plugin.
     target: Execution target ('desktop' or 'android').
@@ -244,7 +260,21 @@ def run_cmd(
       model
   )
 
-  if resolved_model_path != model:
+  if output == "":  # pylint: disable=g-explicit-bool-comparison
+    raise click.UsageError("--output is empty.")
+  match = None
+  # A path is never for a runner; a model in the cache can be, also if its files
+  # are .tflite.
+  if not model.endswith(".tflite"):
+    from litert_cli.core import runners  # pylint: disable=g-import-not-at-top
+
+    utils.restore_stderr()  # For warnings about runners.
+    match = runners.find(model)
+    if constants.DEFAULT_QUIET:
+      utils.enable_quiet_mode()
+
+  # A runner prints only its answer, so that it can go into a file or a pipe.
+  if resolved_model_path != model and not match:
     click.echo(f"Resolved model '{model}' to '{resolved_model_path}'")
 
   # --- Plugin Dispatch Mechanism ---
@@ -277,23 +307,48 @@ def run_cmd(
     return
   # ----------------------------------
 
+  given = {
+      p.opts[0]
+      for p in ctx.command.params
+      if p.name != "target"
+      and ctx.get_parameter_source(p.name) is core.ParameterSource.COMMANDLINE
+  }
+  if target == "android":
+    given.add("--android")
+  flags = {"cpu": cpu, "gpu": gpu, "npu": npu}
+  chosen = {name for name, is_set in flags.items() if is_set}
+  if ctx.params["accelerator"]:
+    chosen.update(accelerator.split(","))
+
+  if match:
+    wrong = [p for p in model_params or () if not p.partition("=")[1]]
+    wrong += [p for p in model_params or () if p.startswith("=")]
+    if wrong:
+      raise click.UsageError(
+          f"--model-params must be like name=value, not {wrong[0]!r}."
+      )
+    from litert_cli.commands.run import with_runner  # pylint: disable=g-import-not-at-top
+
+    utils.restore_stderr()  # For messages of the runner.
+    with_runner.run(
+        match,
+        model,
+        inputs,
+        prompt,
+        output,
+        sorted(chosen),
+        parsed_model_params,
+        given,
+    )
+    return
+  if output is not None:
+    raise click.UsageError("--output is for speech and image models.")
+
   from litert_cli.commands.run import language_model  # pylint: disable=g-import-not-at-top
 
   reference = language_model.find(model, resolved_model_path)
   if reference is not None:
     utils.restore_stderr()  # For the messages of litert-lm.
-    given = {
-        p.opts[0]
-        for p in ctx.command.params
-        if p.name != "target"
-        and ctx.get_parameter_source(p.name) is core.ParameterSource.COMMANDLINE
-    }
-    if target == "android":
-      given.add("--android")
-    flags = {"cpu": cpu, "gpu": gpu, "npu": npu}
-    chosen = {name for name, is_set in flags.items() if is_set}
-    if ctx.params["accelerator"]:
-      chosen.update(accelerator.split(","))
     language_model.run(reference, prompt, sorted(chosen), given)
     return
   if prompt is not None:
