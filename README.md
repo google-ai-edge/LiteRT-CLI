@@ -159,6 +159,9 @@ litert run litert-community/gemma-4-E2B-it-litert-lm
 litert run litert-community/gemma-4-E2B-it-litert-lm \
   --prompt "What is the capital of France?"
 
+# On a Mac with Apple silicon the GPU is used. Choose with --cpu or --gpu
+litert run litert-community/gemma-4-E2B-it-litert-lm --cpu
+
 # With all options of LiteRT-LM
 litert lm run  \
   --from-huggingface-repo=litert-community/gemma-4-E2B-it-litert-lm \

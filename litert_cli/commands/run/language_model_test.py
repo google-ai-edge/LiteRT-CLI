@@ -24,6 +24,7 @@ from unittest import mock
 from absl.testing import absltest
 from click import testing
 from litert_cli import litert
+from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
 from litert_cli.commands import serve
 from litert_cli.commands.run import desktop
@@ -62,6 +63,7 @@ class LanguageModelTest(absltest.TestCase):
     self.litert_lm = self.enterContext(
         mock.patch.object(serve, "run_litert_lm")
     )
+    self.enterContext(mock.patch.object(lm_device, "choose", return_value=[]))
     self.inspect_repo = self.enterContext(
         mock.patch.object(lm_hf, "inspect_repo")
     )

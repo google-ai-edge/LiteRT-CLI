@@ -22,6 +22,7 @@ import os
 import pathlib
 
 import click
+from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
 from litert_cli.commands import serve
 from litert_cli.core import deps
@@ -108,6 +109,10 @@ def run(
   if not os.path.isfile(reference):
     reference = serve.prepare_model(reference)
   deps.ensure_extra("lm")
+  if not accelerators:
+    accelerators = ["gpu"] if lm_device.choose([reference]) else []
+  else:
+    lm_device.warn_if_missing(accelerators[0])
   args = ["run"]
   if prompt is not None:
     args += ["--prompt", prompt]

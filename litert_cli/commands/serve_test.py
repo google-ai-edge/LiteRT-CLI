@@ -26,6 +26,7 @@ from unittest import mock
 from absl.testing import absltest
 from click import testing
 from litert_cli import litert
+from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
 from litert_cli.commands import serve
 from litert_cli.core import constants
@@ -54,6 +55,7 @@ class ServeTest(absltest.TestCase):
     self.enterContext(mock.patch.object(os, "execv", self._execv))
     self.check_address = serve._check_address  # pylint: disable=protected-access
     self.enterContext(mock.patch.object(serve, "_check_address"))
+    self.enterContext(mock.patch.object(lm_device, "choose", return_value=[]))
     self.inspect_repo = self.enterContext(
         mock.patch.object(lm_hf, "inspect_repo")
     )

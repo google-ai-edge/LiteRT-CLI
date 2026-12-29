@@ -30,11 +30,11 @@ import sys
 from typing import Any
 
 import click
+from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
 from litert_cli.core import constants
 from litert_cli.core import deps
 
-_CONFIG_FILE = "config.json"
 # In the names of .litertlm files that only run on certain chips or in browsers.
 _SPECIAL_BUILD = re.compile(
     r"google_tensor|qualcomm|mediatek|intel|coreai|npu|[-_.](web|(sm|qcs|mt)\d{4})",
@@ -121,7 +121,10 @@ def _import_repo(repo_id: str) -> str:
 
 
 def _write_config(
-    names: Sequence[str], values: dict[str, Any], port: int
+    names: Sequence[str],
+    values: dict[str, Any],
+    port: int,
+    on_gpu: Sequence[str] = (),
 ) -> str:
   """Writes a config file for litert-lm and returns its path.
 
@@ -130,31 +133,42 @@ def _write_config(
     values: Settings that override those in the user's config file, which stays
       as it is.
     port: Port of the server. Each one has a file of its own.
+    on_gpu: Models that run on the GPU.
   """
-  user_config = pathlib.Path(lm_hf.imported_path("x")).parents[2] / _CONFIG_FILE
+  user_config = lm_device.config_file()
   config = {}
   if user_config.is_file():
     try:
-      config = json.loads(user_config.read_text(encoding="utf-8") or "{}")
+      text = user_config.read_text(encoding="utf-8").strip()
+      config = json.loads(text or "{}")
     except ValueError as e:
       raise click.ClickException(f"Cannot read {user_config}: {e}") from e
   if not isinstance(config, dict):
     raise click.ClickException(f"Cannot read {user_config}: not a JSON object")
   models = config["models"] = dict(config.get("models") or {})
-  for name in names:
-    # LiteRT-LM takes org/name and org--name for the same model.
-    pair = ("/", "--") if "/" in name else ("--", "/")
-    other = name.replace(*pair)
+
+  def update(name: str, new: dict[str, Any]) -> None:
+    other = lm_device.other_name(name)
     key = other if name not in models and other in models else name
-    models[key] = {**(models.get(key) or {}), **values}
+    models[key] = {**(models.get(key) or {}), **new}
+
+  for name in names:
+    update(name, values)
   if not names:
     config["default"] = {**(config.get("default") or {}), **values}
     for name, model in models.items():
       models[name] = {**(model or {}), **values}
+  for name in on_gpu:
+    update(name, {"backend": "gpu"})
   path = pathlib.Path(constants.LITERT_CLI_CACHE_DIR) / f"serve-{port}.json"
   path.parent.mkdir(parents=True, exist_ok=True)
   path.write_text(json.dumps(config, indent=2), encoding="utf-8")
   return str(path)
+
+
+def _imported_models() -> list[str]:
+  folder = pathlib.Path(lm_hf.imported_path("x")).parents[1]
+  return sorted(p.parent.name for p in folder.glob("*/model.litertlm"))
 
 
 def _check_address(host: str, port: int) -> None:
@@ -256,7 +270,10 @@ def prepare_model(reference: str) -> str:
 @click.option(
     "--accelerator",
     type=click.Choice(["cpu", "gpu", "npu"]),
-    help="Where to run the models. By default LiteRT-LM decides.",
+    help=(
+        "Where to run the models. By default the GPU on a Mac with Apple"
+        " silicon; elsewhere LiteRT-LM decides."
+    ),
 )
 @deps.require_extra("lm")
 def serve_cmd(
@@ -283,6 +300,8 @@ def serve_cmd(
   """
   _check_address(host, port)
   names = [prepare_model(m) for m in models]
+  lm_device.warn_if_missing(accelerator)
+  on_gpu = [] if accelerator else lm_device.choose(names or _imported_models())
   if host not in _LOOPBACK:
     click.secho(
         f"Warning: everyone who can reach {host}:{port} can use the models.",
@@ -311,6 +330,6 @@ def serve_cmd(
   command = ["serve", "--host", host, "--port", str(port)]
   values = {"max_num_tokens": context_window, "backend": accelerator}
   values = {k: v for k, v in values.items() if v}
-  if values:
-    command += ["--config", _write_config(names, values, port)]
+  if values or on_gpu:
+    command += ["--config", _write_config(names, values, port, on_gpu)]
   run_litert_lm(command)
