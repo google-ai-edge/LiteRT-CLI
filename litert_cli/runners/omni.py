@@ -302,13 +302,16 @@ class _Program(runners.Engine):
     found = {"voice": voice, "language": language}
     return {k: v for k, v in found.items() if v is not None}
 
-  def _ask(self, request: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
-    """Yields the answers to one request."""
+  def _say(self, line: str) -> None:
     try:
-      self._process.stdin.write(json.dumps({"id": 1, **request}) + "\n")
+      self._process.stdin.write(line + "\n")
       self._process.stdin.flush()
     except OSError:
       pass  # `_answer` says why the program ended.
+
+  def _ask(self, request: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    """Yields the answers to one request."""
+    self._say(json.dumps({"id": 1, **request}))
     answer = {}
     try:
       while "finish" not in (answer := self._answer()):
@@ -316,7 +319,8 @@ class _Program(runners.Engine):
           raise ValueError(str(answer["error"]))
         yield answer
     except GeneratorExit:
-      # The program cannot stop early. What is left is not for the next request.
+      # It stops after its next piece, which is not for the next request.
+      self._say("cancel")
       while not {"finish", "error"} & set(answer):
         answer = self._answer()
       raise

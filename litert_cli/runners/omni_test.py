@@ -41,6 +41,7 @@ echo '@@ {"ready": true, "voices": ["af_heart", "bf_emma"]}'
 while read -r line; do
   printf '%s\n' "$line" >> "$0.log"
   case "$line" in
+    cancel) continue ;;
     *'"bad"'*) echo '@@ {"id": 1, "error": "cannot say this"}'; continue ;;
     *'"crash"'*) echo "out of memory" >&2; exit 1 ;;
     *audio_file*)
@@ -155,6 +156,7 @@ class OmniTest(absltest.TestCase):
     next(answer)
     answer.close()
     self.assertLen(list(engine.audio_speech({"input": "Hi"})), 2)
+    self.assertEqual(self._logged()[2], "cancel")
 
   def test_voice_and_language_fit(self):
     engine = self._load(_KOKORO)

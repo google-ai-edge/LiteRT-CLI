@@ -21,7 +21,9 @@ import http.server
 import io
 import json
 import os
+import resource
 import socket
+import struct
 import threading
 from unittest import mock
 import wave
@@ -50,6 +52,10 @@ class _Chat(http.server.BaseHTTPRequestHandler):
       self.end_headers()
       self.wfile.write(b"part")
       self.close_connection = True
+      return
+    if body == "slow":
+      if not self.connection.recv(1):  # Waits until the other side leaves.
+        self.server.go_on.set()
       return
     if "stream" not in body:
       self._send(f"{self.path} {self.headers['Authorization']} {body}")
@@ -84,6 +90,7 @@ class MediaServerTest(absltest.TestCase):
     self.asked = []
     self.failure = self.late_failure = None
     self.more = 0
+    self.rate = 8000
     self.left = threading.Event()
     self.chat = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Chat)
     self.chat.go_on = threading.Event()
@@ -115,23 +122,27 @@ class MediaServerTest(absltest.TestCase):
     self.asked.append((api, request))
     if self.failure:
       raise self.failure
-    if api == runners.CHAT_COMPLETIONS:
-      yield from self._talk()
-      return
-    yield {"text": " hel", "audio": b"\1\0", "sample_rate": 8000}
-    yield {"text": "lo", "audio": b"\2\0", "image": b"PNG"}
-
-  def _talk(self):
     try:
-      for text in ("He", "llo", *(["."] * self.more)):
-        yield {"content": text}
+      if api == runners.CHAT_COMPLETIONS:
+        yield from self._talk()
+        return
+      yield {"text": " hel", "audio": b"\1\0", "sample_rate": self.rate}
       if self.late_failure:
         raise self.late_failure
-      usage = {"prompt_tokens": 3, "completion_tokens": 2}
-      yield {"finish_reason": "length", "usage": usage}
+      for _ in range(self.more):
+        yield {"audio": b"\3\0"}
+      yield {"text": "lo", "audio": b"\2\0", "image": b"PNG"}
     except GeneratorExit:
       self.left.set()
       raise
+
+  def _talk(self):
+    for text in ("He", "llo", *(["."] * self.more)):
+      yield {"content": text}
+    if self.late_failure:
+      raise self.late_failure
+    usage = {"prompt_tokens": 3, "completion_tokens": 2}
+    yield {"finish_reason": "length", "usage": usage}
 
   def _chat(self, server=None, **fields):
     fields = {"model": "mind", "messages": [_HI], **fields}
@@ -198,16 +209,24 @@ class MediaServerTest(absltest.TestCase):
     self.assertNotEqual(status, 200)
     self.assertEmpty(self.asked)
 
-  def test_a_client_that_leaves_ends_the_chat(self):
+  def test_a_client_that_leaves_ends_the_answer(self):
     self.more = 10**7
-    for stream in (False, True):
+    self.rate = 24000
+    chat = {"model": "mind", "messages": [_HI]}
+    speech = {"model": "voice", "input": "Hi"}
+    for path, fields in (
+        ("/v1/chat/completions", chat),
+        ("/v1/chat/completions", {**chat, "stream": True}),
+        ("/v1/audio/speech", speech),
+        ("/v1/audio/speech", {**speech, "response_format": "pcm"}),
+    ):
       self.left.clear()
-      body = json.dumps({"model": "mind", "messages": [_HI], "stream": stream})
+      body = json.dumps(fields)
       connection = http.client.HTTPConnection(
           "127.0.0.1", self.server.server_port
       )
       headers = {"Content-Type": "application/json"}
-      connection.request("POST", "/v1/chat/completions", body, headers)
+      connection.request("POST", path, body, headers)
       connection.close()
       self.assertTrue(self.left.wait(10))
 
@@ -232,6 +251,27 @@ class MediaServerTest(absltest.TestCase):
     self.assertEqual(
         self.asked, [(runners.AUDIO_SPEECH, {"input": "Hi", "voice": "a"})]
     )
+
+  def test_speech_while_it_is_made(self):
+    body = {"model": "voice", "input": "Hi", "response_format": "pcm"}
+    status, answer = self._ask("/v1/audio/speech", body)
+    self.assertEqual((status, b"Use wav" in answer), (400, True))
+    self.rate = 24000
+    self.assertEqual(self._ask("/v1/audio/speech", body), (200, b"\1\0\2\0"))
+    with socket.create_connection(self.server.server_address) as s:
+      sent = json.dumps(body).encode()
+      s.sendall(
+          b"POST /v1/audio/speech HTTP/1.0\r\nContent-Type: application/json"
+          b"\r\nContent-Length: %d\r\n\r\n%s" % (len(sent), sent)
+      )
+      answer = b"".join(iter(lambda: s.recv(999), b""))
+    self.assertEqual(answer.split(b"\r\n\r\n", 1)[1], b"\1\0\2\0")
+    self.assertNotIn(b"chunked", answer)
+    self.late_failure = runners.Error("gone")
+    with self.assertRaises(http.client.IncompleteRead):
+      self._ask("/v1/audio/speech", body)
+    self.failure = ValueError("no such voice")
+    self.assertEqual(self._ask("/v1/audio/speech", body)[0], 400)
 
   def test_a_model_with_one_voice(self):
     body = {"model": "one-voice", "input": "Hi", "voice": "alloy"}
@@ -262,7 +302,12 @@ class MediaServerTest(absltest.TestCase):
         (speech, {**ask, "model": "brush"}, 404, "No model 'brush'"),
         (speech, {"input": "Hi"}, 400, "model is missing"),
         (speech, {**ask, "input": " "}, 400, "input is missing"),
-        (speech, {**ask, "response_format": "mp3"}, 400, "can only be wav"),
+        (
+            speech,
+            {**ask, "response_format": "mp3"},
+            400,
+            "can only be wav or pcm",
+        ),
         (speech, {**ask, "speed": 2}, 400, "speed can only be 1"),
         (speech, {**ask, "input": ["Hi"]}, 400, "input must be text"),
         (speech, {**ask, "instructions": "sing"}, 400, "It knows: voice"),
@@ -398,6 +443,44 @@ class MediaServerTest(absltest.TestCase):
     self.assertEqual(answer.read1(100), b"data: 0\n\n")
     self.chat.go_on.set()
     self.assertEqual(answer.read(), b"data: 1\n\ndata: 2\n\n")
+
+  def test_expect_is_not_handed_on(self):
+    # The server would answer it at once, long before the real answer.
+    with mock.patch.object(_Chat, "handle_expect_100") as expect:
+      _, answer = self._ask("/v1/x", "text", {"Expect": "100-continue"})
+    self.assertIn(b"text", answer)
+    expect.assert_not_called()
+
+  def test_many_open_files(self):
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if resource.RLIM_INFINITY != limits[1] < 2048:
+      self.skipTest("Not so many files can be open here.")
+    if resource.RLIM_INFINITY != limits[0] < 2048:
+      resource.setrlimit(resource.RLIMIT_NOFILE, (2048, limits[1]))
+      self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+    files = [os.dup(1) for _ in range(1100)]
+    for file in files:
+      self.addCleanup(os.close, file)
+    self.assertEqual(self._chat()[0], 200)
+    self.assertEqual(self._ask("/v1/x", "text")[0], 418)
+
+  def test_a_client_that_leaves_ends_the_connection_to_the_server(self):
+    fail = self.enterContext(
+        mock.patch.object(media_server._Handler, "_fail")  # pylint: disable=protected-access
+    )
+    for reset in (False, True):
+      self.chat.go_on.clear()
+      connection = http.client.HTTPConnection(
+          "127.0.0.1", self.server.server_port
+      )
+      connection.request("POST", "/v1/chat/completions", "slow")
+      self.assertFalse(self.chat.go_on.wait(0.5))
+      if reset:
+        linger = struct.pack("ii", 1, 0)
+        connection.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+      connection.close()
+      self.assertTrue(self.chat.go_on.wait(10))
+    fail.assert_not_called()
 
   def test_a_chat_server_that_is_gone(self):
     self.chat.shutdown()

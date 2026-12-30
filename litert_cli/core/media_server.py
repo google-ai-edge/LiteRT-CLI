@@ -38,7 +38,7 @@ import http.server
 import ipaddress
 import json
 import re
-import select
+import selectors
 import socket
 import time
 from typing import Any
@@ -57,9 +57,10 @@ _ROUTES = {
 }
 _MAX_BODY = 200 * 1024 * 1024
 _MAX_IMAGES = 4
+_PCM_RATE = 24000  # What clients of OpenAI expect without a file header.
 # Headers that belong to one connection only.
 _HOP_HEADERS = frozenset(
-    ("connection", "host", "keep-alive", "transfer-encoding")
+    ("connection", "expect", "host", "keep-alive", "transfer-encoding")
 )
 
 
@@ -117,6 +118,20 @@ def _host_of(url: str) -> str | None:
   return parts.hostname
 
 
+def _reads(connection: socket.socket) -> selectors.BaseSelector:
+  """Returns what waits until a connection has data, for `with`.
+
+  `select.select` cannot do that if many files are open.
+  """
+  selector = selectors.DefaultSelector()
+  selector.register(connection, selectors.EVENT_READ)
+  return selector
+
+
+class _ClientLeft(Exception):
+  """The client does not wait for the answer any more."""
+
+
 class _Handler(http.server.BaseHTTPRequestHandler):
   """Answers one connection."""
 
@@ -140,6 +155,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
   def _handle(self) -> None:
     """Answers one request."""
+    try:
+      self._route()
+    except (_ClientLeft, ConnectionError):
+      self.close_connection = True
+
+  def _route(self) -> None:
     body = self._body()
     if body is None:
       self.close_connection = True  # The rest of the request is not read.
@@ -232,38 +253,44 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
   def _check_client(self) -> None:
     """Raises an error if the client has left."""
-    readable, _, _ = select.select([self.connection], [], [], 0)
-    if readable and not self.connection.recv(1, socket.MSG_PEEK):
-      raise ConnectionResetError
+    with _reads(self.connection) as data:
+      readable = data.select(0)
+    try:
+      left = readable and not self.connection.recv(1, socket.MSG_PEEK)
+    except ConnectionError as e:
+      raise _ClientLeft from e
+    if left:
+      raise _ClientLeft
+
+  def _ask(
+      self, model: Media, api: str, request: Mapping[str, Any]
+  ) -> Iterator[Mapping[str, Any]]:
+    """Yields the pieces of an answer. The model stops if the client leaves."""
+    with contextlib.closing(model.ask(api, request)) as answer:
+      for piece in answer:
+        self._check_client()
+        yield piece
 
   def _chat(self, model: Media, fields: Mapping[str, Any]) -> None:
     """Answers a chat, at once or in pieces."""
     api = runners.CHAT_COMPLETIONS
     request = chat_api.request(fields, model.info.apis[api])
-    with contextlib.closing(model.ask(api, request)) as answer:
-      try:
-        if not fields.get("stream"):
-          kept = []
-          for piece in answer:
-            kept.append(piece)
-            self._check_client()
-          self._send_json(chat_api.answer(fields, kept))
-          return
-        events = chat_api.events(fields, answer)
-        event = next(events)  # A wrong request fails here.
-        self.close_connection = True  # This is where the answer ends.
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        while event is not None:
-          self.wfile.write(f"data: {event}\n\n".encode())
-          self.wfile.flush()
-          self._check_client()
-          event = next(events, None)
-      except ConnectionError:
-        self.close_connection = True
+    with contextlib.closing(self._ask(model, api, request)) as answer:
+      if not fields.get("stream"):
+        self._send_json(chat_api.answer(fields, list(answer)))
+        return
+      events = chat_api.events(fields, answer)
+      event = next(events)  # A wrong request fails here.
+      self.close_connection = True  # This is where the answer ends.
+      self.send_response(200)
+      self.send_header("Content-Type", "text/event-stream")
+      self.send_header("Cache-Control", "no-cache")
+      self.send_header("Connection", "close")
+      self.end_headers()
+      while event is not None:
+        self.wfile.write(f"data: {event}\n\n".encode())
+        self.wfile.flush()
+        event = next(events, None)
 
   do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = do_HEAD = _handle
 
@@ -311,22 +338,60 @@ class _Handler(http.server.BaseHTTPRequestHandler):
   def _transcribe(self, model: Media, request: dict[str, Any]) -> None:
     form = _take(request, "response_format", "json", "text")
     _take(request, "stream", "false")
-    text = pieces.text(model.ask(runners.AUDIO_TRANSCRIPTIONS, request))
+    text = pieces.text(
+        self._ask(model, runners.AUDIO_TRANSCRIPTIONS, request)
+    )
     if form == "text":
       self._send(200, "text/plain; charset=utf-8", f"{text}\n".encode())
     else:
       self._send_json({"text": text})
 
   def _speak(self, model: Media, request: dict[str, Any]) -> None:
-    _take(request, "response_format", "wav")
+    form = _take(request, "response_format", "wav", "pcm")
     _take(request, "stream_format", "audio")
     known = model.info.apis[runners.AUDIO_SPEECH]
     if "speed" not in known:
       _take(request, "speed", 1)
     if "voice" not in known:  # OpenAI needs it, also if there is only one.
       request.pop("voice", None)
-    answer = model.ask(runners.AUDIO_SPEECH, request)
-    self._send(200, "audio/wav", pieces.wav(answer))
+    answer = self._ask(model, runners.AUDIO_SPEECH, request)
+    if form == "pcm":
+      self._send_pcm(answer)
+    else:
+      self._send(200, "audio/wav", pieces.wav(answer))
+
+  def _send_pcm(self, answer: Iterator[Mapping[str, Any]]) -> None:
+    """Sends speech while it is made."""
+    with contextlib.closing(answer):
+      sounds = (p for p in answer if p.get("audio"))
+      piece = next(sounds, None)  # A wrong request fails here.
+      if piece is None:
+        raise runners.Error("The model gave no audio.")
+      rate = piece["sample_rate"]
+      if rate != _PCM_RATE:
+        raise ValueError(
+            f"pcm has {_PCM_RATE} samples a second, but this model has {rate}."
+            " Use wav."
+        )
+      try:
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/pcm")
+        chunked = self.request_version != "HTTP/1.0"  # Which has no chunks.
+        if chunked:
+          self.send_header("Transfer-Encoding", "chunked")
+        else:
+          self.close_connection = True  # This is where the sound ends.
+        self.end_headers()
+        while piece is not None:
+          data = piece["audio"]
+          self.wfile.write(
+              b"%x\r\n%s\r\n" % (len(data), data) if chunked else data
+          )
+          piece = next(sounds, None)
+        if chunked:
+          self.wfile.write(b"0\r\n\r\n")
+      except (ValueError, runners.Error):
+        self.close_connection = True  # Without the last line it is not whole.
 
   def _draw(self, model: Media, request: dict[str, Any]) -> None:
     """Answers with one or more pictures."""
@@ -346,7 +411,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       if i and "seed" in model.info.apis[runners.IMAGES_GENERATIONS]:
         # Without another seed, the pictures would be the same.
         request = {**request, "seed": (seed + i) % 2**31}
-      image = pieces.png(model.ask(runners.IMAGES_GENERATIONS, request))
+      image = pieces.png(
+          self._ask(model, runners.IMAGES_GENERATIONS, request)
+      )
       images.append({"b64_json": base64.b64encode(image).decode("ascii")})
     self._send_json({"created": int(time.time()), "data": images})
 
@@ -382,6 +449,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     try:
       try:
         connection.request(self.command, self.path, body or None, headers)
+        # Before a whole answer nothing comes for a long time. If the client
+        # leaves then, closing the connection lets the server know.
+        with _reads(connection.sock) as data:
+          while not data.select(0.2):
+            self._check_client()
         answer = connection.getresponse()
       except (OSError, http.client.HTTPException) as e:
         self._fail(502, f"The chat server does not answer: {e}")
