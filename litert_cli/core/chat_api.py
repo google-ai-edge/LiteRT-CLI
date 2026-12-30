@@ -164,11 +164,25 @@ def request(
   if "stop" in result:
     raw_stop = result["stop"]
     if isinstance(raw_stop, str):
+      if len(raw_stop) > _MAX_STOP_LENGTH:
+        raise ValueError(
+            f"Each stop sequence must be at most {_MAX_STOP_LENGTH} characters."
+        )
       stops = [raw_stop] if raw_stop else []
     elif isinstance(raw_stop, list) and all(
         isinstance(s, str) for s in raw_stop
     ):
-      stops = [s for s in raw_stop if s]
+      if len(raw_stop) > _MAX_STOP_SEQUENCES:
+        raise ValueError(
+            f"stop accepts at most {_MAX_STOP_SEQUENCES} sequences."
+        )
+      for s in raw_stop:
+        if len(s) > _MAX_STOP_LENGTH:
+          raise ValueError(
+              f"Each stop sequence must be at most {_MAX_STOP_LENGTH}"
+              " characters."
+          )
+      stops = list(dict.fromkeys(s for s in raw_stop if s))
     else:
       raise ValueError("stop must be a string or list of strings.")
     if stops:
@@ -217,6 +231,87 @@ def request(
     raise ValueError("messages is missing.")
   result["messages"] = [_message(m, known) for m in messages]
   return result
+
+
+_MAX_STOP_SEQUENCES = 64
+_MAX_STOP_LENGTH = 256
+
+
+def match_stop(text: str, stops: Sequence[str]) -> tuple[str, str | None]:
+  """Cuts `text` before the earliest stop string, returning `(trimmed, match)`."""
+  earliest = -1
+  matched: str | None = None
+  for s in stops:
+    if not s:
+      continue
+    idx = text.find(s)
+    if idx != -1 and (earliest == -1 or idx < earliest):
+      earliest = idx
+      matched = s
+  if earliest == -1:
+    return text, None
+  return text[:earliest], matched
+
+
+def apply_stop(
+    pieces: Iterator[Mapping[str, Any]], stops: Sequence[str]
+) -> Iterator[Mapping[str, Any]]:
+  """Yields chat pieces, stopping `content` at the first matching stop string.
+
+  Buffers the trailing `max(len(s)) - 1` characters of `content` so stop strings
+  split across chunks are still caught. Closes `pieces` early on match and sets
+  `finish_reason` to `"stop"`.
+  """
+  non_empty = list(dict.fromkeys(s for s in stops if s))
+  if not non_empty:
+    yield from pieces
+    return
+  hold = max(len(s) for s in non_empty) - 1
+  buf = ""
+  try:
+    for piece in pieces:
+      text = piece.get("content") or ""
+      rest = {k: v for k, v in piece.items() if k != "content"}
+      flush = bool(
+          rest.get("tool_calls")
+          or rest.get("finish_reason")
+          or rest.get("usage")
+      )
+      if not text:
+        if buf and flush:
+          yield {"content": buf}
+          buf = ""
+        if rest:
+          yield rest
+        continue
+      buf += text
+      trimmed, matched = match_stop(buf, non_empty)
+      if matched is not None:
+        if rest.get("reasoning_content"):
+          yield {"reasoning_content": rest["reasoning_content"]}
+        if trimmed:
+          yield {"content": trimmed}
+        final: dict[str, Any] = {"finish_reason": "stop"}
+        if rest.get("usage"):
+          final["usage"] = rest["usage"]
+        yield final
+        return
+      out: dict[str, Any] = dict(rest)
+      if len(buf) > hold:
+        emit = len(buf) - hold
+        out["content"] = buf[:emit]
+        buf = buf[emit:]
+      if flush and buf:
+        out["content"] = (out.get("content") or "") + buf
+        buf = ""
+      if out:
+        yield out
+    if buf:
+      yield {"content": buf}
+  finally:
+    close = getattr(pieces, "close", None)
+    if callable(close):
+      close()
 
 
 def _calls(

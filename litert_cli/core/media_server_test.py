@@ -367,6 +367,26 @@ class MediaServerTest(absltest.TestCase):
         self._ask("/v1/embeddings", {"model": "other", "input": "hi"})[0], 418
     )
 
+  def test_chat_stop_sequence_handled_for_runners_without_stop(self):
+    status, body = self._chat(stop="ll")
+    self.assertEqual(status, 200)
+    choice = json.loads(body)["choices"][0]
+    self.assertEqual(choice["message"]["content"], "He")
+    self.assertEqual(choice["finish_reason"], "stop")
+    # `mind` does not declare `stop`, so it was stripped before calling it.
+    self.assertNotIn("stop", self.asked[-1][1])
+
+    status, body = self._chat(stop="ll", stream=True)
+    self.assertEqual(status, 200)
+    chunks = [
+        json.loads(line[6:])
+        for line in body.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+    self.assertEqual(text, "He")
+    self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+
   def test_chat(self):
     status, body = self._chat(max_tokens=5)
     message = json.loads(body)["choices"][0]["message"]

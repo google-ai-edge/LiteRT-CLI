@@ -180,6 +180,108 @@ class ChatApiTest(absltest.TestCase):
         with self.assertRaises(ValueError):
           self._request(**bad)
 
+  def test_apply_stop_splits_and_closes_early(self):
+    closed = []
+
+    def stream():
+      try:
+        yield {"reasoning_content": "END"}
+        yield {"content": "Hello EN"}
+        yield {"content": "D world"}
+        yield {"content": "never reached"}
+      finally:
+        closed.append(True)
+
+    got = list(chat_api.apply_stop(stream(), ["END"]))
+    self.assertTrue(closed)
+    self.assertEqual(
+        got,
+        [
+            {"reasoning_content": "END"},
+            {"content": "Hello "},
+            {"finish_reason": "stop"},
+        ],
+    )
+    self.assertEqual(chat_api.match_stop("ab", ["b", "ab"]), ("", "ab"))
+
+    # Flushes buffered tail before tool_calls when no stop matches.
+    got2 = list(
+        chat_api.apply_stop(
+            iter([{"content": "hi E"}, {"tool_calls": [_CALL]}]), ["END"]
+        )
+    )
+    self.assertEqual("".join(p.get("content", "") for p in got2), "hi E")
+    self.assertEqual(got2[-1]["tool_calls"], [_CALL])
+
+    # None-valued metadata fields do not flush the buffer or miss split stops.
+    empty = dict.fromkeys(("tool_calls", "finish_reason", "usage"))
+    got_fixed = list(
+        chat_api.apply_stop(
+            iter([
+                {**empty, "content": "Hi EN"},
+                {**empty, "content": "D!"},
+            ]),
+            ["END"],
+        )
+    )
+    self.assertEqual("".join(p.get("content") or "" for p in got_fixed), "Hi ")
+    self.assertEqual(got_fixed[-1]["finish_reason"], "stop")
+
+    # Combined final piece preserves finish_reason and usage at stream end.
+    ans = chat_api.answer(
+        _fields(),
+        list(
+            chat_api.apply_stop(
+                iter([{
+                    "content": "Hi E",
+                    "finish_reason": "length",
+                    "usage": _USAGE,
+                }]),
+                ["END"],
+            )
+        ),
+    )
+    self.assertEqual(ans["choices"][0]["message"]["content"], "Hi E")
+    self.assertEqual(ans["choices"][0]["finish_reason"], "length")
+    self.assertEqual(ans["usage"]["total_tokens"], 5)
+
+    # Content-free trailing usage piece stays last after flushing buffer.
+    ans2 = chat_api.answer(
+        _fields(),
+        list(
+            chat_api.apply_stop(
+                iter([{"content": "Hi E"}, {"usage": _USAGE}]), ["END"]
+            )
+        ),
+    )
+    self.assertEqual(ans2["choices"][0]["message"]["content"], "Hi E")
+    self.assertEqual(ans2["usage"]["total_tokens"], 5)
+
+    # reasoning_content on the same piece as a matched stop is preserved.
+    ans3 = chat_api.answer(
+        _fields(),
+        list(
+            chat_api.apply_stop(
+                iter([{"reasoning_content": "hmm", "content": "Hi END tail"}]),
+                ["END"],
+            )
+        ),
+    )
+    self.assertEqual(ans3["choices"][0]["message"]["reasoning_content"], "hmm")
+    self.assertEqual(ans3["choices"][0]["message"]["content"], "Hi ")
+    self.assertEqual(ans3["choices"][0]["finish_reason"], "stop")
+
+    # Stop sequences are deduplicated and bounded.
+    self.assertEqual(self._request(stop=["a", "b", "a"])["stop"], ["a", "b"])
+    for bad in (
+        {"stop": "x" * 257},
+        {"stop": ["x" * 257]},
+        {"stop": [f"s{i}" for i in range(65)]},
+    ):
+      with self.subTest(bad):
+        with self.assertRaises(ValueError):
+          self._request(**bad)
+
   def test_answer(self):
     pieces = [
         {"reasoning_content": "hm"},

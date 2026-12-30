@@ -331,24 +331,28 @@ class _Handler(http.server.BaseHTTPRequestHandler):
   def _chat(self, model: Media, fields: Mapping[str, Any]) -> None:
     """Answers a chat, at once or in pieces."""
     api = runners.CHAT_COMPLETIONS
-    request = chat_api.request(fields, model.info.apis[api])
-    with contextlib.closing(self._ask(model, api, request)) as answer:
-      if not fields.get("stream"):
-        self._send_json(chat_api.answer(fields, list(answer)))
-        return
-      events = chat_api.events(fields, answer)
-      event = next(events)  # A wrong request fails here.
-      self.close_connection = True  # This is where the answer ends.
-      self.send_response(200)
-      self._send_cors()
-      self.send_header("Content-Type", "text/event-stream")
-      self.send_header("Cache-Control", "no-cache")
-      self.send_header("Connection", "close")
-      self.end_headers()
-      while event is not None:
-        self.wfile.write(f"data: {event}\n\n".encode())
-        self.wfile.flush()
-        event = next(events, None)
+    known = model.info.apis[api]
+    request = chat_api.request(fields, known)
+    stops = () if "stop" in known else tuple(request.pop("stop", ()))
+    with contextlib.closing(self._ask(model, api, request)) as raw_answer:
+      answer = chat_api.apply_stop(raw_answer, stops) if stops else raw_answer
+      with contextlib.closing(answer):
+        if not fields.get("stream"):
+          self._send_json(chat_api.answer(fields, list(answer)))
+          return
+        events = chat_api.events(fields, answer)
+        event = next(events)  # A wrong request fails here.
+        self.close_connection = True  # This is where the answer ends.
+        self.send_response(200)
+        self._send_cors()
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        while event is not None:
+          self.wfile.write(f"data: {event}\n\n".encode())
+          self.wfile.flush()
+          event = next(events, None)
 
   do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = do_HEAD = _handle
 
