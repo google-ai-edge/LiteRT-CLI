@@ -28,6 +28,7 @@ import click
 # Module and object of each command.
 _ROUTES = {
     'benchmark': ('litert_cli.commands.benchmark.cli', 'benchmark_cmd'),
+    'catalog': ('litert_cli.commands.catalog', 'catalog_cmd'),
     'clean': ('litert_cli.commands.clean', 'clean_cmd'),
     'compile': ('litert_cli.commands.compile', 'compile_cmd'),
     'connect': ('litert_cli.commands.connect', 'connect_cmd'),

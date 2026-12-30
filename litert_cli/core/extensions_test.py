@@ -30,6 +30,7 @@ from litert_cli.core import extensions
 
 _BUILTIN = [
     "benchmark",
+    "catalog",
     "clean",
     "compile",
     "connect",

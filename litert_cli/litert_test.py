@@ -43,6 +43,7 @@ class LitertTest(parameterized.TestCase):
         commands,
         [
             'benchmark',
+            'catalog',
             'clean',
             'compile',
             'connect',
