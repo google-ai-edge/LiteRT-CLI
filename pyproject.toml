@@ -119,3 +119,6 @@ version = {file = ["VERSION"]}
 [tool.setuptools.packages.find]
 include = ["litert_cli*"]
 exclude = ["litert_cli.test_data*"]
+
+[tool.setuptools.package-data]
+"litert_cli.core" = ["data/*.json"]

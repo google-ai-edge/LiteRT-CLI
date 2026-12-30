@@ -120,8 +120,14 @@ class LanguageModelTest(absltest.TestCase):
     self._file("cache/org__m/m_Qualcomm_SM8750.litertlm")
     self._run("org/m")
     self.litert_lm.assert_called_once_with(["run", "--", path])
-    self._file("cache/org__m/other.litertlm")
-    self.assertIn("several", self._run("org/m", code=1))
+    pathlib.Path(path).unlink()
+    self._file("cache/org__m/m_Qualcomm_SM8650.litertlm")
+    self.assertIn("for certain chips", self._run("org/m", code=1))
+    self.litert_lm.reset_mock()
+    self._file("cache/org__m/m_f32.litertlm")
+    path = self._file("cache/org__m/m_int8.litertlm")
+    self._run("org/m")
+    self.litert_lm.assert_called_once_with(["run", "--", path])
     self.inspect_repo.assert_not_called()
 
   def test_a_converted_model_is_found(self):
@@ -173,6 +179,42 @@ class LanguageModelTest(absltest.TestCase):
     self.inspect_repo.return_value = lm_hf.RepoInfo("org/m", "r", ("a.bin",))
     self.assertIn("has no .litertlm file", self._run("org/m", code=1))
     self.litert_lm.assert_not_called()
+
+  def test_catalog_alias_lookup_and_accelerator_target_filtering(self):
+    from litert_cli.commands.run import language_model  # pylint: disable=g-import-not-at-top
+    import click  # pylint: disable=g-import-not-at-top
+
+    qwen_dir = self.dir / "qwen"
+    qwen_dir.mkdir()
+    preferred = qwen_dir / "Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm"
+    base = qwen_dir / "Qwen3-0.6B.litertlm"
+    preferred.write_bytes(b"a")
+    base.write_bytes(b"b")
+    repo = "litert-community/Qwen3-0.6B"
+    by_alias = language_model.find("small", str(qwen_dir), resolved_hf_id=repo)
+    by_repo = language_model.find(repo, str(qwen_dir), resolved_hf_id=repo)
+    self.assertEqual(by_alias, str(preferred))
+    self.assertEqual(by_repo, str(preferred))
+
+    # Explicit CPU request rejects a GPU-only Gemma 4 E4B artifact; no target
+    # still selects it.
+    gemma_dir = self.dir / "gemma"
+    gemma_dir.mkdir()
+    gpu_file = gemma_dir / "gemma-4-E4B-it-gpu.litertlm"
+    gpu_file.write_bytes(b"g")
+    gemma_repo = "litert-community/gemma-4-E4B-it-litert-lm"
+    self.assertEqual(
+        language_model.find(gemma_repo, str(gemma_dir)), str(gpu_file)
+    )
+    with self.assertRaises(click.ClickException):
+      language_model.find(gemma_repo, str(gemma_dir), targets=("cpu",))
+
+    # Same accelerator filtering applies on the remote import path.
+    self.inspect_repo.return_value = lm_hf.RepoInfo(
+        gemma_repo, "r", ("gemma-4-E4B-it-gpu.litertlm",)
+    )
+    with self.assertRaises(click.ClickException):
+      serve.prepare_model(gemma_repo, targets=("cpu",))
 
 
 if __name__ == "__main__":

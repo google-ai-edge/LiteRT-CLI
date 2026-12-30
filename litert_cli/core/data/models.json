@@ -1,0 +1,402 @@
+{
+  "schema": "litert.catalog.v0.1",
+  "updated": "2026-12-30",
+  "models": [
+    {
+      "id": "gemma-4-e2b",
+      "aliases": [
+        "gemma-4-E2B-it"
+      ],
+      "name": "Gemma 4 E2B Instruct",
+      "repo": "litert-community/gemma-4-E2B-it-litert-lm",
+      "task": "chat",
+      "capabilities": [
+        "audio",
+        "json_mode",
+        "tools",
+        "vision"
+      ],
+      "summary": "Compact multimodal generalist with tool calling.",
+      "variants": [
+        {
+          "file": "gemma-4-E2B-it.litertlm",
+          "quant": "int4",
+          "targets": [
+            "cpu",
+            "metal",
+            "gpu"
+          ],
+          "size_gb": 2.48,
+          "min_ram_gb": 4
+        }
+      ],
+      "verified_on": {
+        "macos_arm64": "2026-07-25",
+        "linux_cpu": "2026-12-30"
+      }
+    },
+    {
+      "id": "gemma-4-e4b",
+      "aliases": [
+        "gemma-4-E4B-it"
+      ],
+      "name": "Gemma 4 E4B Instruct",
+      "repo": "litert-community/gemma-4-E4B-it-litert-lm",
+      "task": "chat",
+      "capabilities": [
+        "audio",
+        "tools",
+        "vision"
+      ],
+      "summary": "Mid-size multimodal generalist with tool calling.",
+      "variants": [
+        {
+          "file": "gemma-4-E4B-it.litertlm",
+          "quant": "int4",
+          "targets": [
+            "cpu",
+            "metal",
+            "gpu"
+          ],
+          "size_gb": 3.49,
+          "min_ram_gb": 6
+        },
+        {
+          "file": "gemma-4-E4B-it-gpu.litertlm",
+          "quant": "int4",
+          "targets": [
+            "metal",
+            "gpu"
+          ],
+          "size_gb": 3.36,
+          "min_ram_gb": 6
+        }
+      ],
+      "verified_on": {
+        "macos_arm64": "2026-12-30"
+      }
+    },
+    {
+      "id": "qwen3-0.6b",
+      "aliases": [
+        "Qwen3-0.6B"
+      ],
+      "name": "Qwen3 0.6B",
+      "repo": "litert-community/Qwen3-0.6B",
+      "task": "chat",
+      "capabilities": [
+        "reasoning"
+      ],
+      "summary": "Tiny reasoning model for fast local tests and CPU runs.",
+      "variants": [
+        {
+          "file": "Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm",
+          "quant": "dynamic_wi4b32_afp32",
+          "targets": [
+            "cpu",
+            "metal",
+            "gpu"
+          ],
+          "size_gb": 0.34,
+          "min_ram_gb": 1
+        },
+        {
+          "file": "Qwen3-0.6B.litertlm",
+          "quant": "default",
+          "targets": [
+            "cpu",
+            "metal",
+            "gpu"
+          ],
+          "size_gb": 0.61,
+          "min_ram_gb": 2
+        }
+      ],
+      "verified_on": {
+        "macos_arm64": "2026-07-25",
+        "linux_cpu": "2026-12-29"
+      }
+    },
+    {
+      "id": "minicpm5-1b",
+      "aliases": [
+        "MiniCPM5-1B"
+      ],
+      "name": "MiniCPM 5 1B",
+      "repo": "litert-community/MiniCPM5-1B",
+      "task": "chat",
+      "capabilities": [],
+      "summary": "Lightweight 1B chat model.",
+      "variants": [
+        {
+          "file": "minicpm_wi4b32_wi8_afp32.litertlm",
+          "quant": "wi4b32_wi8_afp32",
+          "targets": [
+            "cpu",
+            "metal",
+            "gpu"
+          ],
+          "size_gb": 0.79,
+          "min_ram_gb": 2
+        },
+        {
+          "file": "minicpm_wi4b32_wi8_afp32_gpu_opt.litertlm",
+          "quant": "wi4b32_wi8_afp32",
+          "targets": [
+            "metal",
+            "gpu"
+          ],
+          "size_gb": 0.79,
+          "min_ram_gb": 2
+        }
+      ],
+      "verified_on": {
+        "macos_arm64": "2026-07-25"
+      }
+    },
+    {
+      "id": "muse-glimmer-1.5-30b",
+      "aliases": [
+        "Muse-Glimmer-1.5-30B"
+      ],
+      "name": "Muse Glimmer 1.5 30B",
+      "repo": "litert-community/Muse-Glimmer-1.5-30B",
+      "task": "chat",
+      "capabilities": [
+        "json_mode",
+        "reasoning",
+        "tools",
+        "vision"
+      ],
+      "summary": "Large multimodal reasoning model for high-RAM desktops.",
+      "variants": [
+        {
+          "file": "muse-glimmer-1.5-30b.litertlm",
+          "quant": "int4",
+          "targets": [
+            "cpu",
+            "metal",
+            "gpu"
+          ],
+          "size_gb": 17.75,
+          "min_ram_gb": 24
+        }
+      ],
+      "verified_on": {
+        "macos_arm64": "2026-12-24"
+      }
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "aliases": [
+        "Qwen4-35B-A3B"
+      ],
+      "name": "Qwen4 35B-A3B",
+      "repo": "litert-community/Qwen4-35B-A3B",
+      "task": "chat",
+      "capabilities": [
+        "json_mode",
+        "reasoning",
+        "tools"
+      ],
+      "summary": "Sparse MoE reasoning and tool-calling model for desktops.",
+      "variants": [
+        {
+          "file": "qwen4-35b-a3b.litertlm",
+          "quant": "int4",
+          "targets": [
+            "cpu",
+            "metal",
+            "gpu"
+          ],
+          "size_gb": 29.4,
+          "min_ram_gb": 40
+        },
+        {
+          "file": "qwen4-35b-a3b-q2.litertlm",
+          "quant": "q2",
+          "targets": [
+            "cpu",
+            "metal",
+            "gpu"
+          ],
+          "size_gb": 21.99,
+          "min_ram_gb": 32
+        }
+      ],
+      "verified_on": {
+        "macos_arm64": "2026-12-24"
+      }
+    },
+    {
+      "id": "parakeet-tdt-0.6b",
+      "aliases": [
+        "parakeet-tdt-0.6b-v3"
+      ],
+      "name": "Parakeet TDT 0.6B v3",
+      "repo": "litert-community/parakeet-tdt-0.6b-v3",
+      "task": "asr",
+      "capabilities": [
+        "audio",
+        "timestamps"
+      ],
+      "summary": "High-accuracy multilingual speech recognition (CPU only).",
+      "variants": [
+        {
+          "file": "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
+          "quant": "int8",
+          "targets": [
+            "cpu"
+          ],
+          "size_gb": 0.61,
+          "min_ram_gb": 2,
+          "runner": "omni"
+        }
+      ],
+      "verified_on": {
+        "macos_arm64_cpu": "2026-08-02"
+      }
+    },
+    {
+      "id": "qwen3-asr-0.6b",
+      "aliases": [
+        "Qwen3-ASR-0.6B"
+      ],
+      "name": "Qwen3 ASR 0.6B",
+      "repo": "litert-community/Qwen3-ASR-0.6B",
+      "task": "asr",
+      "capabilities": [
+        "audio"
+      ],
+      "summary": "Multilingual speech recognition (CPU only).",
+      "variants": [
+        {
+          "file": "qwen3_asr_0.6b_5s_i8.litertlm",
+          "quant": "int8",
+          "targets": [
+            "cpu"
+          ],
+          "size_gb": 0.96,
+          "min_ram_gb": 2,
+          "runner": "omni"
+        }
+      ],
+      "verified_on": {
+        "macos_arm64_cpu": "2026-08-02"
+      }
+    },
+    {
+      "id": "whisper-tiny",
+      "aliases": [],
+      "name": "Whisper Tiny",
+      "repo": "litert-community/whisper-tiny",
+      "task": "asr",
+      "capabilities": [
+        "audio"
+      ],
+      "summary": "Ultra-small speech recognition model.",
+      "variants": [
+        {
+          "file": "whisper_tiny_30s_i8.litertlm",
+          "quant": "int8",
+          "targets": [
+            "cpu",
+            "metal",
+            "gpu"
+          ],
+          "size_gb": 0.04,
+          "min_ram_gb": 1,
+          "runner": "omni"
+        }
+      ],
+      "verified_on": {
+        "linux_cpu": "2026-12-24"
+      }
+    },
+    {
+      "id": "kokoro-82m",
+      "aliases": [
+        "Kokoro-82M"
+      ],
+      "name": "Kokoro 82M",
+      "repo": "litert-community/Kokoro-82M",
+      "task": "tts",
+      "capabilities": [
+        "audio"
+      ],
+      "summary": "Fast, lightweight text-to-speech (CPU only).",
+      "variants": [
+        {
+          "file": "kokoro_int8_fp16.litertlm",
+          "quant": "int8_fp16",
+          "targets": [
+            "cpu"
+          ],
+          "size_gb": 0.29,
+          "min_ram_gb": 1,
+          "runner": "omni"
+        }
+      ],
+      "verified_on": {
+        "linux_cpu": "2026-12-24"
+      }
+    },
+    {
+      "id": "qwen3-tts-0.6b",
+      "aliases": [
+        "Qwen3-TTS-12Hz-0.6B"
+      ],
+      "name": "Qwen3 TTS 12Hz 0.6B",
+      "repo": "litert-community/Qwen3-TTS-12Hz-0.6B-Base",
+      "task": "tts",
+      "capabilities": [
+        "audio",
+        "voice_cloning"
+      ],
+      "summary": "Expressive text-to-speech with voice cloning (CPU only).",
+      "variants": [
+        {
+          "file": "qwen3_tts_int8_v2.litertlm",
+          "quant": "int8",
+          "targets": [
+            "cpu"
+          ],
+          "size_gb": 2.24,
+          "min_ram_gb": 4,
+          "runner": "omni"
+        }
+      ],
+      "verified_on": {
+        "linux_cpu": "2026-12-28"
+      }
+    },
+    {
+      "id": "bonsai-image-4b",
+      "aliases": [
+        "Bonsai-Image-4B"
+      ],
+      "name": "Bonsai Image 4B",
+      "repo": "litert-community/Bonsai-Image-ternary-4B",
+      "task": "image",
+      "capabilities": [
+        "image_generation"
+      ],
+      "summary": "Local text-to-image generation.",
+      "variants": [
+        {
+          "file": "bonsai-flux2-4b.litertlm",
+          "quant": "ternary_int4",
+          "targets": [
+            "cpu"
+          ],
+          "size_gb": 4.27,
+          "min_ram_gb": 8,
+          "runner": "omni"
+        }
+      ],
+      "verified_on": {
+        "linux_cpu": "2026-12-28"
+      }
+    }
+  ]
+}

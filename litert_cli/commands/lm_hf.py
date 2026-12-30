@@ -30,7 +30,7 @@ it is resolved before forwarding:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import datetime
 import importlib.metadata
@@ -127,6 +127,8 @@ class RepoInfo:
   gated: bool = False
   parameters: int | None = None
   checkpoint_bytes: int = 0
+  # Bytes of the .litertlm files by name, where known.
+  litertlm_sizes: Mapping[str, int] = dataclasses.field(default_factory=dict)
 
   @property
   def litertlm_files(self) -> tuple[str, ...]:
@@ -417,6 +419,11 @@ def inspect_repo(repo_id: str, token: str | None = None) -> RepoInfo:
       gated=bool(info.gated),
       parameters=getattr(safetensors, "total", None),
       checkpoint_bytes=sum(s.size or 0 for s in weights),
+      litertlm_sizes={
+          s.rfilename: s.size
+          for s in siblings
+          if s.rfilename.endswith(".litertlm") and s.size
+      },
   )
 
 
@@ -646,7 +653,7 @@ def _print_plan(
   click.echo(f"  {'; '.join(size + [settings])}")
   parameters = _parameter_count(repo.parameters, repo.checkpoint_bytes)
   click.echo(f"  {estimate_line(parameters)}")
-  warning = ram_warning(_physical_ram_bytes(), estimate(parameters)[0])
+  warning = ram_warning(physical_ram_bytes(), estimate(parameters)[0])
   if warning:
     click.echo(f"  {warning}")
   click.echo(f"  output: {_display_path(bundle_dir)}")
@@ -718,7 +725,7 @@ def ram_warning(physical_bytes: int | None, needed_gb: float) -> str | None:
   return None
 
 
-def _physical_ram_bytes() -> int | None:
+def physical_ram_bytes() -> int | None:
   try:
     return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
   except (AttributeError, OSError, ValueError):

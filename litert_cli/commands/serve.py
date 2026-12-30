@@ -17,14 +17,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 import dataclasses
 import filecmp
 import functools
 import json
 import os
 import pathlib
-import re
 import shutil
 import signal
 import socket
@@ -39,17 +38,13 @@ from litert_cli import runners
 from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
 from litert_cli.commands.run import with_runner
+from litert_cli.core import catalog
 from litert_cli.core import constants
 from litert_cli.core import deps
 from litert_cli.core import media_server
 from litert_cli.core import runner_process
 from litert_cli.core import server_process
 
-# In the names of .litertlm files that only run on certain chips or in browsers.
-_SPECIAL_BUILD = re.compile(
-    r"google_tensor|qualcomm|mediatek|intel|coreai|npu|[-_.](web|(sm|qcs|mt)\d{4})",
-    re.IGNORECASE,
-)
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 
@@ -74,25 +69,22 @@ def _import(args: Sequence[str]) -> None:
     raise click.ClickException(f"Could not import {args[-1]}.")
 
 
-def general_files(files: Sequence[str]) -> list[str]:
+def _ram_gb() -> float | None:
+  ram = lm_hf.physical_ram_bytes()
+  return ram / (1024**3) if ram else None
+
+
+def general_files(
+    files: Sequence[str], sizes: Mapping[str, int] | None = None
+) -> list[str]:
   """Returns the .litertlm files of a repo that a computer may run.
 
-  Leaves out builds for certain chips and for browsers, if others are there.
-  Of `model.litertlm` and variants of it such as `model-gpu.litertlm`, only the
-  first is left.
-
-  Args:
-    files: The .litertlm files of a repo.
+  Delegates to `core.catalog.general_files` with this machine's physical RAM.
   """
-  general = [f for f in files if not _SPECIAL_BUILD.search(f)] or list(files)
-  if not general:
-    return []
-  shortest = min(general, key=len)
-  stem = shortest.removesuffix(".litertlm")
-  return [shortest] if all(f.startswith(stem) for f in general) else general
+  return catalog.general_files(files, sizes, ram_gb=_ram_gb())
 
 
-def _import_repo(repo_id: str) -> str:
+def _import_repo(repo_id: str, *, targets: Collection[str] = ()) -> str:
   """Imports the .litertlm file of a Hugging Face repo."""
   try:
     repo = lm_hf.inspect_repo(repo_id)
@@ -110,23 +102,29 @@ def _import_repo(repo_id: str) -> str:
           f" `litert convert {repo_id}` (see `litert convert --help`)."
       )
     raise click.ClickException(message)
-  general = general_files(files)
-  if len(general) > 1:
+  selection = catalog.load().select_file(
+      repo_id,
+      files,
+      sizes=repo.litertlm_sizes,
+      targets=targets,
+      ram_gb=_ram_gb(),
+  )
+  if selection.file is None:
     raise click.ClickException(
-        f"{repo_id} has {len(general)} .litertlm files that may fit. Import"
-        " one of them and use its name:\n"
+        f"{repo_id} only has .litertlm files that cannot be picked"
+        f" automatically ({selection.reason}). Import one and use its name:\n"
         + "\n".join(
             f"  litert lm import --from-huggingface-repo {repo_id} {f} NAME"
-            for f in general
+            for f in selection.candidates or files
         )
     )
   if len(files) > 1:
     click.echo(
-        f"Using {general[0]}, the general one of {len(files)} .litertlm files."
-        " To choose another: litert lm import --from-huggingface-repo"
-        f" {repo_id} FILE NAME, then use NAME"
+        f"Using {selection.file} ({selection.reason}). To choose another:"
+        f" litert lm import --from-huggingface-repo {repo_id} FILE NAME, then"
+        " use NAME"
     )
-  _import(["--from-huggingface-repo", repo_id, "--", general[0], repo_id])
+  _import(["--from-huggingface-repo", repo_id, "--", selection.file, repo_id])
   return repo_id
 
 
@@ -321,7 +319,7 @@ def run_litert_lm(args: Sequence[str]) -> None:
     sys.exit(130)
 
 
-def prepare_model(reference: str) -> str:
+def prepare_model(reference: str, *, targets: Collection[str] = ()) -> str:
   """Makes a model available to litert-lm and returns its name there.
 
   Args:
@@ -357,7 +355,7 @@ def prepare_model(reference: str) -> str:
     _import(["--", str(path), name])
     return name
   if lm_hf.looks_like_hf_repo(reference):
-    return _import_repo(reference)
+    return _import_repo(reference, targets=targets)
   raise click.ClickException(
       f"No model '{reference}'. Give the name of a model in `litert lm list`, a"
       " .litertlm file, or a Hugging Face repo id (org/name)."
@@ -435,7 +433,8 @@ def serve_cmd(
   has_chat = bool(chat_models) or not media
   if has_chat:
     deps.ensure_extra("lm")
-  names = [prepare_model(m) for m in chat_models]
+  targets = (accelerator,) if accelerator else ()
+  names = [prepare_model(m, targets=targets) for m in chat_models]
   if both := sorted(set(names) & set(media)):
     raise click.UsageError(
         f"{both[0]} is the name of two models. Give the file another name."

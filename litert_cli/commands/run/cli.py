@@ -348,7 +348,10 @@ def run_cmd(
 
   from litert_cli.commands.run import language_model  # pylint: disable=g-import-not-at-top
 
-  reference = language_model.find(model, resolved_model_path)
+  targets = tuple(chosen) if len(chosen) == 1 else ()
+  reference = language_model.find(
+      model, resolved_model_path, resolved_hf_id=resolved_hf_id, targets=targets
+  )
   if reference is not None:
     utils.restore_stderr()  # For the messages of litert-lm.
     language_model.run(reference, prompt, sorted(chosen), given)

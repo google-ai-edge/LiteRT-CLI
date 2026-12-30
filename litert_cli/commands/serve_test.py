@@ -151,6 +151,7 @@ class ServeTest(absltest.TestCase):
         (("m-gpu.litertlm", "m.litertlm", "m_Google_Tensor_G5.litertlm"), "m"),
         (("m_1-web.litertlm", "m-1.litertlm", "m1-Intel_LNL.litertlm"), "m-1"),
         (("m_int8.litertlm", "m_int8_mt6989.litertlm"), "m_int8"),
+        (("m_f32.litertlm", "m_int8.litertlm", "m_int4.litertlm"), "m_int8"),
         (("only_Qualcomm_SM8750.litertlm",), "only_Qualcomm_SM8750"),
     ):
       with self.subTest(files):
@@ -174,10 +175,15 @@ class ServeTest(absltest.TestCase):
 
   def test_models_that_cannot_be_served(self):
     self.inspect_repo.return_value = lm_hf.RepoInfo(
-        "org/m", "r", ("a.litertlm", "b.litertlm")
+        "org/m",
+        "r",
+        ("m_Qualcomm_SM8650.litertlm", "m_MediaTek_MT6993.litertlm"),
     )
     for model, message in (
-        ("org/m", "--from-huggingface-repo org/m b.litertlm NAME"),
+        (
+            "org/m",
+            "--from-huggingface-repo org/m m_MediaTek_MT6993.litertlm NAME",
+        ),
         ("missing.litertlm", "Model file not found"),
         ("typo", "No model 'typo'"),
     ):

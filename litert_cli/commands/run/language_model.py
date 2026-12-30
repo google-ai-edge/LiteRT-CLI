@@ -25,6 +25,7 @@ import click
 from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
 from litert_cli.commands import serve
+from litert_cli.core import catalog
 from litert_cli.core import deps
 
 # Parameters of `litert run` that language models have as well.
@@ -33,7 +34,13 @@ _PARAMETERS = frozenset(
 )
 
 
-def find(model: str, resolved_path: str) -> str | None:
+def find(
+    model: str,
+    resolved_path: str,
+    *,
+    resolved_hf_id: str | None = None,
+    targets: Collection[str] = (),
+) -> str | None:
   """Returns what litert-lm can run of a model reference.
 
   Nothing is downloaded.
@@ -56,17 +63,25 @@ def find(model: str, resolved_path: str) -> str | None:
   if resolved_path != model:
     # Got by `litert download`, or made in a subfolder by `litert lm run`.
     folder = pathlib.Path(resolved_path)
-    files = list(folder.glob("*.litertlm")) or folder.glob("*/model.litertlm")
-    general = serve.general_files(
-        sorted(str(f.relative_to(folder)) for f in files)
+    files = list(folder.glob("*.litertlm")) or list(
+        folder.glob("*/model.litertlm")
     )
-    if len(general) > 1:
-      raise click.ClickException(
-          f"{resolved_path} has several .litertlm files. Give the path of one:"
-          f" {', '.join(general)}"
+    if files:
+      sizes = {str(f.relative_to(folder)): f.stat().st_size for f in files}
+      ram = lm_hf.physical_ram_bytes()
+      selection = catalog.load().select_file(
+          resolved_hf_id or model,
+          sorted(sizes),
+          sizes=sizes,
+          targets=targets,
+          ram_gb=ram / (1024**3) if ram else None,
       )
-    if general:
-      return os.path.join(resolved_path, general[0])
+      if selection.file is None:
+        raise click.ClickException(
+            f"{resolved_path} has .litertlm files for certain chips. Give the"
+            f" path of one: {', '.join(selection.candidates or sorted(sizes))}"
+        )
+      return os.path.join(resolved_path, selection.file)
   if lm_hf.is_imported(model) or lm_hf.looks_like_hf_repo(model):
     return model
   return None
@@ -107,7 +122,8 @@ def run(
   if reference.endswith(".litertlm") and not os.path.isfile(reference):
     raise click.ClickException(f"Model file not found: {reference}")
   if not os.path.isfile(reference):
-    reference = serve.prepare_model(reference)
+    targets = (accelerators[0],) if accelerators else ()
+    reference = serve.prepare_model(reference, targets=targets)
   deps.ensure_extra("lm")
   if not accelerators:
     accelerators = ["gpu"] if lm_device.choose([reference]) else []
