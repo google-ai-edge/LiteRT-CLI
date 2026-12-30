@@ -275,6 +275,28 @@ def run_cmd(
     if constants.DEFAULT_QUIET:
       utils.enable_quiet_mode()
 
+  if (
+      resolved_model_path == model
+      and not match
+      and not model.endswith((".tflite", ".litertlm"))
+  ):
+    from litert_cli.commands import serve as serve_cmd  # pylint: disable=g-import-not-at-top
+
+    utils.restore_stderr()
+    try:
+      catalog_repo = serve_cmd.resolve_catalog_ref(model)
+      if catalog_repo != model:
+        model = catalog_repo
+        resolved_model_path, resolved_hf_id = (
+            core_models.resolve_model_reference(model)
+        )
+        from litert_cli import runners  # pylint: disable=g-import-not-at-top
+
+        match = runners.find(model)
+    finally:
+      if constants.DEFAULT_QUIET:
+        utils.enable_quiet_mode()
+
   # A runner prints only its answer, so that it can go into a file or a pipe.
   if resolved_model_path != model and not match:
     click.echo(f"Resolved model '{model}' to '{resolved_model_path}'")

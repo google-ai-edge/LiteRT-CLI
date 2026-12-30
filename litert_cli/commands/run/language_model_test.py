@@ -79,6 +79,25 @@ class LanguageModelTest(absltest.TestCase):
     self.assertEqual(result.exit_code, code, result.output)
     return result.output
 
+  def test_catalog_short_name_runs_resolved_repo(self):
+    repo = "litert-community/gemma-4-E2B-it-litert-lm"
+    self.inspect_repo.return_value = lm_hf.RepoInfo(
+        repo, "r", ("gemma-4-E2B-it.litertlm",)
+    )
+    self._run("gemma-4-e2b")
+    self.assertEqual(
+        self.imports.call_args.args[0][1:],
+        [
+            "import",
+            "--from-huggingface-repo",
+            repo,
+            "--",
+            "gemma-4-E2B-it.litertlm",
+            repo,
+        ],
+    )
+    self.litert_lm.assert_called_once_with(["run", "--", repo])
+
   def test_a_file_runs_where_it_is(self):
     path = self._file(_FILE)
     for args, expected in (
@@ -215,6 +234,17 @@ class LanguageModelTest(absltest.TestCase):
     )
     with self.assertRaises(click.ClickException):
       serve.prepare_model(gemma_repo, targets=("cpu",))
+
+    # Invalid LITERT_CATALOG_PATH surfaces as a friendly ClickException.
+    from litert_cli.core import catalog  # pylint: disable=g-import-not-at-top
+
+    bad_cat = self.dir / "bad_catalog.json"
+    bad_cat.write_text("{not json", encoding="utf-8")
+    with mock.patch.dict(os.environ, {catalog.CATALOG_PATH_ENV: str(bad_cat)}):
+      with self.assertRaisesRegex(click.ClickException, "Could not load"):
+        serve.resolve_catalog_ref("gemma-4-e2b")
+      out = self._run("gemma-4-e2b", code=1)
+      self.assertIn("Could not load catalog", out)
 
 
 if __name__ == "__main__":

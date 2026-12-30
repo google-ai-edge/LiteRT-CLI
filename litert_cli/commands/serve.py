@@ -35,6 +35,7 @@ from typing import Any
 
 import click
 from litert_cli import runners
+from litert_cli.commands import catalog as catalog_cmd
 from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
 from litert_cli.commands.run import with_runner
@@ -102,7 +103,7 @@ def _import_repo(repo_id: str, *, targets: Collection[str] = ()) -> str:
           f" `litert convert {repo_id}` (see `litert convert --help`)."
       )
     raise click.ClickException(message)
-  selection = catalog.load().select_file(
+  selection = catalog_cmd.load_catalog().select_file(
       repo_id,
       files,
       sizes=repo.litertlm_sizes,
@@ -319,6 +320,22 @@ def run_litert_lm(args: Sequence[str]) -> None:
     sys.exit(130)
 
 
+def resolve_catalog_ref(reference: str) -> str:
+  """Resolves a catalog id or alias to its Hugging Face repo id."""
+  if (
+      lm_hf.is_imported(reference)
+      or lm_hf.looks_like_hf_repo(reference)
+      or reference.endswith(".litertlm")
+      or os.path.exists(os.path.expanduser(reference))
+  ):
+    return reference
+  entry = catalog_cmd.load_catalog().get(reference)
+  if entry is None:
+    return reference
+  click.echo(f"Using catalog model '{entry.id}' ({entry.repo}).", err=True)
+  return entry.repo
+
+
 def prepare_model(reference: str, *, targets: Collection[str] = ()) -> str:
   """Makes a model available to litert-lm and returns its name there.
 
@@ -354,11 +371,15 @@ def prepare_model(reference: str, *, targets: Collection[str] = ()) -> str:
     # A hard link where possible, which takes no space.
     _import(["--", str(path), name])
     return name
+  reference = resolve_catalog_ref(reference)
+  if lm_hf.is_imported(reference):
+    return reference
   if lm_hf.looks_like_hf_repo(reference):
     return _import_repo(reference, targets=targets)
   raise click.ClickException(
-      f"No model '{reference}'. Give the name of a model in `litert lm list`, a"
-      " .litertlm file, or a Hugging Face repo id (org/name)."
+      f"No model '{reference}'. Give a catalog id (`litert catalog models`),"
+      " the name of a model in `litert lm list`, a .litertlm file, or a Hugging"
+      " Face repo id (org/name)."
   )
 
 
@@ -427,9 +448,18 @@ def serve_cmd(
     $ litert serve litert-community/whisper-tiny litert-community/Kokoro-82M
   """
   _check_address(host, port)
-  media = {m: match for m in models if (match := runners.find(m))}
+  media = {}
+  chat_models = []
+  for raw in models:
+    if match := runners.find(raw):
+      media[raw] = match
+      continue
+    resolved = resolve_catalog_ref(raw)
+    if resolved != raw and (match := runners.find(resolved)):
+      media[resolved] = match
+    else:
+      chat_models.append(resolved)
   options = _load_options(model_params, media)
-  chat_models = [m for m in models if m not in media]
   has_chat = bool(chat_models) or not media
   if has_chat:
     deps.ensure_extra("lm")

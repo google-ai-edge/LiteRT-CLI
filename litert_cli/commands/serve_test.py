@@ -173,6 +173,16 @@ class ServeTest(absltest.TestCase):
         self.assertEqual("convert" in output, "config.json" in files)
     self.assertEmpty(self.calls)
 
+  def test_catalog_short_name_resolves_to_repo(self):
+    repo = "litert-community/gemma-4-E2B-it-litert-lm"
+    self.inspect_repo.return_value = lm_hf.RepoInfo(
+        repo, "r", ("gemma-4-E2B-it.litertlm",)
+    )
+    output = self._run("gemma-4-e2b")
+    self.assertIn(repo, output)
+    self.assertEqual(self.calls[0][2], repo)
+    self.assertEqual(self.calls[0][4], "gemma-4-E2B-it.litertlm")
+
   def test_models_that_cannot_be_served(self):
     self.inspect_repo.return_value = lm_hf.RepoInfo(
         "org/m",

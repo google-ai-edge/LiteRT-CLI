@@ -22,10 +22,10 @@ import os
 import pathlib
 
 import click
+from litert_cli.commands import catalog as catalog_cmd
 from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
 from litert_cli.commands import serve
-from litert_cli.core import catalog
 from litert_cli.core import deps
 
 # Parameters of `litert run` that language models have as well.
@@ -69,7 +69,7 @@ def find(
     if files:
       sizes = {str(f.relative_to(folder)): f.stat().st_size for f in files}
       ram = lm_hf.physical_ram_bytes()
-      selection = catalog.load().select_file(
+      selection = catalog_cmd.load_catalog().select_file(
           resolved_hf_id or model,
           sorted(sizes),
           sizes=sizes,
