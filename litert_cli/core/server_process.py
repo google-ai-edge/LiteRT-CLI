@@ -24,10 +24,12 @@ import subprocess
 import threading
 import time
 
+import click
 from litert_cli import runners
 from litert_cli.core import runner_process
 
 _HOST = "127.0.0.1"
+_PATIENCE = 30  # Seconds until a hint what `litert serve` waits for.
 
 
 def free_port() -> int:
@@ -95,6 +97,7 @@ class ServerProcess:
       server: runners.Server,
   ) -> None:
     """Waits until the program can take requests."""
+    hint = time.monotonic() + _PATIENCE
     deadline = time.monotonic() + server.ready_timeout
     while process.poll() is None:
       if time.monotonic() > deadline:
@@ -111,6 +114,13 @@ class ServerProcess:
         pass
       finally:
         connection.close()
+      if time.monotonic() > hint:
+        hint = float("inf")
+        click.echo(
+            f"Still waiting for {self._model}:"
+            f" http://{_HOST}:{port}{server.ready_path} does not answer yet.",
+            err=True,
+        )
       time.sleep(0.1)
     raise runners.Error(
         f"The server for {self._model} ended with exit code"

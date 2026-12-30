@@ -15,13 +15,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import os
 import signal
 import sys
 import tempfile
 import threading
 import time
+from unittest import mock
 
 from absl.testing import absltest
 from litert_cli import runners
@@ -120,8 +123,13 @@ class ServerProcessTest(absltest.TestCase):
     program = _PROGRAM.replace("Handler.left < 0", "False")
     program = f"import os; open({log.name!r}, 'w').write(str(os.getpid()))\n{program}"
     server = self._server("never", runner=_Runner(program))
-    with self.assertRaisesRegex(runners.Error, "not ready after 1 s"):
+    with (
+        mock.patch.object(server_process, "_PATIENCE", 0),
+        contextlib.redirect_stderr(io.StringIO()) as hint,
+        self.assertRaisesRegex(runners.Error, "not ready after 1 s"),
+    ):
       server.start()
+    self.assertRegex(hint.getvalue(), "waiting for never: http.*/health")
     with self.assertRaises(ProcessLookupError):
       os.kill(int(log.read()), 0)
 

@@ -34,6 +34,7 @@ import signal
 import subprocess
 import sys
 import threading
+import traceback
 from typing import Any
 
 from litert_cli import runners
@@ -217,6 +218,14 @@ def end(process: subprocess.Popen[str]) -> None:
       process.wait()
 
 
+def _describe(error: Exception) -> str:
+  """Returns the text for the user. Shows the author where a bug is."""
+  if isinstance(error, runners.Error):
+    return str(error)
+  traceback.print_exception(error)
+  return f"{type(error).__name__}: {error}"
+
+
 def _requests() -> Iterator[tuple[dict[str, Any], threading.Event]]:
   """Yields the requests of stdin, each with an event that is set to end it."""
   waiting = queue.SimpleQueue()
@@ -257,17 +266,17 @@ def main(argv: Sequence[str] | None = None) -> int:
   try:
     if match is None:
       raise runners.Error(f"No runner knows {args.model}.")
-    engine = match.runner.load(args.model, runners.Settings(**args.settings))
+    engine = runners.load(
+        match, args.model, runners.Settings(**args.settings)
+    )
   except Exception as e:  # pylint: disable=broad-exception-caught
-    say(error=str(e) or type(e).__name__)
+    say(error=_describe(e))
     return 1
   try:
     say(ready=True)
     for ask, cancelled in _requests():
       try:
-        pieces = getattr(engine, ask["api"])(_unpack(ask["request"]))
-        if not hasattr(pieces, "close"):  # Not all iterators have it.
-          pieces = (p for p in pieces)
+        pieces = runners.ask(engine, ask["api"], _unpack(ask["request"]))
         with contextlib.closing(pieces):
           for piece in pieces:
             say(piece=_pack(piece))
@@ -277,7 +286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
       except ValueError as e:
         say(wrong=str(e))
       except Exception as e:  # pylint: disable=broad-exception-caught
-        say(error=str(e) or type(e).__name__)
+        say(error=_describe(e))
         break  # The next request gets a new process.
   finally:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)

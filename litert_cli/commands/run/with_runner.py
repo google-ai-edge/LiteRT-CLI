@@ -161,9 +161,9 @@ def run(
     if api == runners.CHAT_COMPLETIONS:
       request = chat_api.request(request, match.info.apis[api])
     runners.check(match.info, api, request)
-    engine = match.runner.load(model, settings)
+    engine = runners.load(match, model, settings)
     try:
-      answer = getattr(engine, api)(request)
+      answer = runners.ask(engine, api, request)
       if api == runners.CHAT_COMPLETIONS:
         _chat(answer, path)
         if not path:

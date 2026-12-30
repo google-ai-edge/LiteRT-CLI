@@ -166,7 +166,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       self.close_connection = True  # The rest of the request is not read.
       return
     path = self.path.partition("?")[0]
-    if server := self.server.servers.get(self._model(body)):
+    if server := (
+        self.server.servers and self.server.servers.get(self._model(body))
+    ):
       try:
         port = server.start()  # Again, if it has ended.
       except runners.Error as e:
@@ -196,12 +198,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     elif self.server.chat_port:
       self._forward(body, self.server.chat_port)
     else:
-      self._fail(404, f"There is no chat model on this server for {path}.")
+      name = self._model(body)
+      what = f"No model {name!r}" if name else "There is no chat model"
+      self._fail(404, f"{what} on this server for {path}.")
 
   def _model(self, body: bytes) -> str | None:
-    """Returns the model that a request names, if servers of runners are there."""
-    if not self.server.servers or not body:
-      return None
+    """Returns the model that a request names, if any."""
     kind = self.headers.get("Content-Type") or ""
     try:
       if self.headers.get_content_type() == "multipart/form-data":

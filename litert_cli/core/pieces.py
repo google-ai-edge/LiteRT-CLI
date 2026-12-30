@@ -35,8 +35,10 @@ def wav(pieces: Iterable[Mapping[str, Any]]) -> bytes:
   for piece in pieces:
     audio += piece.get("audio", b"")
     rate = piece.get("sample_rate", rate)
-  if not audio or not rate:
+  if not audio:
     raise runners.Error("The model gave no audio.")
+  if not rate:
+    raise runners.Error("The model did not give the sample_rate of its audio.")
   out = io.BytesIO()
   with wave.open(out, "wb") as f:
     f.setnchannels(1)

@@ -46,7 +46,8 @@ can do. LiteRT CLI does the rest: options, files, HTTP, and a process for each
 model.
 
 If a package has a server with the OpenAI API already, it needs no engine. A
-`ServerRunner` with the command that starts the server is enough.
+`ServerRunner` with the command that starts the server is enough. Its models
+work in `litert serve` only.
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 import dataclasses
 import importlib
 import importlib.metadata
+import traceback
 from typing import Any
 
 import click
@@ -78,6 +80,20 @@ APIS = {
     IMAGES_GENERATIONS: "prompt",
 }
 
+# The fields of a piece of an answer. Each piece has at least one of them.
+_PIECES = {
+    CHAT_COMPLETIONS: (
+        "content",
+        "reasoning_content",
+        "tool_calls",
+        "finish_reason",
+        "usage",
+    ),
+    AUDIO_TRANSCRIPTIONS: ("text",),
+    AUDIO_SPEECH: ("audio",),
+    IMAGES_GENERATIONS: ("image",),
+}
+
 # Runners of LiteRT CLI itself, as "module:class" by name.
 _BUILTIN = {
     "omni": "litert_cli.runners.omni:OmniRunner",
@@ -98,7 +114,8 @@ class ModelInfo:
       Each with the fields of a request that it understands, besides the one
       that is always there. They can be fields that OpenAI does not have, such
       as `steps`. Other fields are an error for the user, so that nothing is
-      ignored in silence.
+      ignored in silence. If several APIs fit what a user gives to `litert run`,
+      it takes the first one.
     settings: Names of further settings for loading the model, which come in
       `Settings.options`.
   """
@@ -159,13 +176,16 @@ class Engine:
       reasoning_content  a text: what the model thinks before it answers
       tool_calls         a list of {"function": {"name": ..., "arguments": ...}}
                          with the arguments as JSON text, each call complete
-      finish_reason      "stop", or "length" if the answer was cut off
+      finish_reason      "stop", also after tool calls, or "length" if the
+                         answer was cut off
       usage              {"prompt_tokens": ..., "completion_tokens": ...}
 
     The last two come with the last piece.
 
-    The content of a message is a text. If `ModelInfo.apis` names `image_url` or
-    `input_audio` among the fields, it can also be a list of parts with those.
+    The content of a message is always there, as a text. If `ModelInfo.apis`
+    names `image_url` or `input_audio` among the fields, it can also be a list
+    of parts with those. There is one name for each thing: `max_tokens` comes as
+    `max_completion_tokens`, and the role `developer` as `system`.
 
     Args:
       request: `messages`, and those of the other fields that the runner names,
@@ -275,6 +295,9 @@ class ServerRunner(Runner):
     """
 
 
+# What follows is for LiteRT CLI. Runners do not need it.
+
+
 @dataclasses.dataclass(frozen=True)
 class Match:
   """A runner that knows a model."""
@@ -295,6 +318,53 @@ def check(info: ModelInfo, api: str, request: Mapping[str, Any]) -> None:
     )
 
 
+def load(match: Match, model: str, settings: Settings) -> Engine:
+  """Returns the engine for a model, and checks that it has its methods."""
+  engine = match.runner.load(model, settings)
+  if not isinstance(engine, Engine):
+    raise TypeError(
+        f"load() of the runner '{match.name}' has to return a subclass of"
+        f" Engine, not a {type(engine).__name__}."
+    )
+  for api in match.info.apis:
+    method = getattr(engine, api, None)
+    stub = getattr(method, "__func__", method) is getattr(Engine, api)
+    if stub or not callable(method):
+      engine.close()
+      raise TypeError(
+          f"{type(engine).__name__} has no method {api}, but match() of the"
+          f" runner '{match.name}' names it."
+      )
+  return engine
+
+
+def ask(
+    engine: Engine, api: str, request: Mapping[str, Any]
+) -> Iterator[Mapping[str, Any]]:
+  """Yields the answer of an engine, and checks its form."""
+  answer = getattr(engine, api)(request)
+  if not isinstance(answer, Iterator):
+    raise TypeError(
+        f"{api} has to yield its answer in pieces, not return a"
+        f" {type(answer).__name__}."
+    )
+  try:
+    for piece in answer:
+      if not isinstance(piece, Mapping) or not set(piece) & set(_PIECES[api]):
+        # Without the text of the model, which can be private.
+        given = type(piece).__name__
+        if isinstance(piece, Mapping):
+          given += f" with {', '.join(map(str, piece)) or 'nothing'}"
+        raise TypeError(
+            f"{api} has to yield dicts with {' or '.join(_PIECES[api])}, not"
+            f" a {given}."
+        )
+      yield piece
+  finally:
+    if hasattr(answer, "close"):  # Not all iterators have it.
+      answer.close()
+
+
 def _warn(message: str) -> None:
   click.secho(f"Warning: {message}", fg="yellow", err=True)
 
@@ -305,6 +375,8 @@ def _load_class(name: str, load) -> Runner | None:
     runner = load()()
     if not isinstance(runner, Runner):
       raise TypeError("not a subclass of litert_cli.runners.Runner")
+    if not runner.api_version:
+      raise TypeError(f"its class needs `api_version = {API_VERSION}`")
     if runner.api_version != API_VERSION:
       raise TypeError(
           f"made for version {runner.api_version} of the interface, but this is"
@@ -350,5 +422,9 @@ def find(model: str) -> Match | None:
         raise ValueError(f"no known API among {list(info.apis)}")
       return Match(name, runner, dataclasses.replace(info, apis=apis))
     except Exception as e:  # pylint: disable=broad-exception-caught
-      _warn(f"the runner '{name}' failed: {type(e).__name__}: {e}")
+      place = traceback.extract_tb(e.__traceback__)[-1]
+      _warn(
+          f"the runner '{name}' failed: {type(e).__name__}: {e}"
+          f" ({place.filename}:{place.lineno})"
+      )
   return None

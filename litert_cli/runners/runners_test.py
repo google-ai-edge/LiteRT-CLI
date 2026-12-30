@@ -111,6 +111,79 @@ class RunnersTest(absltest.TestCase):
     self.assertEqual(result.exit_code, code, result.output)
     return result.output
 
+  def test_mistakes_of_authors(self):
+    class Engine(runners.Engine):
+      """Each method has another mistake."""
+
+      def audio_transcriptions(self, request):
+        return "hello"
+
+      def audio_speech(self, request):
+        yield b"sound"
+
+      def chat_completions(self, request):
+        yield {"text": "secret"}
+
+    for api, message in (
+        ("audio_transcriptions", "yield its answer in pieces, not return a str"),
+        ("audio_speech", "dicts with audio, not a bytes"),
+        ("chat_completions", "or usage, not a dict with text"),
+        ("images_generations", "Engine has no method images_generations"),
+    ):
+      with self.subTest(api):
+        self.points.clear()
+        runner = _runner(api, self.log)
+        with mock.patch.object(runner, "load", return_value=Engine()):
+          self._install("a", runner)
+          match = runners.find("org/m")
+          with self.assertRaisesRegex(TypeError, message):
+            engine = runners.load(match, "org/m", runners.Settings())
+            list(runners.ask(engine, api, {}))
+
+  def test_an_engine_that_cannot_be_used_is_closed(self):
+    log = self.log
+
+    class Empty(runners.Engine):
+
+      def close(self):
+        log.append("closed")
+
+    info = runners.ModelInfo({"audio_speech": ()})
+    for engine, message in (
+        (Empty(), "has no method audio_speech"),
+        (object(), "not a object"),
+    ):
+      runner = mock.Mock(**{"load.return_value": engine})
+      match = runners.Match("a", runner, info)
+      with self.assertRaisesRegex(TypeError, message):
+        runners.load(match, "org/m", runners.Settings())
+    self.assertEqual(self.log, ["closed"])
+
+  def test_methods_are_looked_up_as_they_are_called(self):
+    class Bound(runners.Engine):
+
+      def __init__(self):
+        self.audio_speech = lambda request: iter(())
+
+    class Without(_Engine):
+      audio_speech = None
+
+    info = runners.ModelInfo({"audio_speech": ()})
+    for engine, good in ((Bound(), True), (Without(self.log), False)):
+      runner = mock.Mock(**{"load.return_value": engine})
+      match = runners.Match("a", runner, info)
+      with self.subTest(good):
+        if good:
+          runners.load(match, "org/m", runners.Settings())
+          continue
+        with self.assertRaisesRegex(TypeError, "has no method audio_speech"):
+          runners.load(match, "org/m", runners.Settings())
+
+  def test_an_answer_can_be_any_iterator(self):
+    engine = mock.Mock(**{"audio_speech.return_value": iter([{"audio": b"a"}])})
+    answer = runners.ask(engine, "audio_speech", {})
+    self.assertEqual(list(answer), [{"audio": b"a"}])
+
   def test_the_first_by_name_wins(self):
     self._install("b", _runner("audio_speech", self.log))
     self._install("a", _runner("images_generations", self.log))
@@ -121,10 +194,17 @@ class RunnersTest(absltest.TestCase):
     self._install("a", ImportError("no torch"))
     self._install("b", dict)
     self._install("c", _runner("dance", self.log))
-    self._install("d", _runner("audio_speech", self.log))
+    self._install("d", _runner("audio_speech", self.log, version=0))
+    self._install("e", _runner("audio_speech", self.log))
     with contextlib.redirect_stderr(io.StringIO()) as err:
-      self.assertEqual(runners.find("org/m").name, "d")
-    for text in ("no torch", "'b'", "no known API among ['dance']"):
+      self.assertEqual(runners.find("org/m").name, "e")
+    for text in (
+        "no torch",
+        "'b'",
+        "no known API among ['dance']",
+        "__init__.py:",
+        "needs `api_version = 1`",
+    ):
       self.assertIn(text, err.getvalue())
 
   def test_a_runner_for_another_version_is_left_out(self):

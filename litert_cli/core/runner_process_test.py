@@ -47,11 +47,11 @@ class Engine(runners.Engine):
     if text == "slow":
       open(os.environ["LOG"], "a").write("started ")
       time.sleep(60)
-    yield {"pid": os.getpid(), **request}
+    yield {"audio": b"", "pid": os.getpid(), **request}
     if text == "long":
       try:
         while True:
-          yield {"more": 1}
+          yield {"audio": b""}
       finally:
         open(os.environ["LOG"], "a").write("stopped ")
     if text == "stuck":
@@ -117,7 +117,7 @@ class RunnerProcessTest(absltest.TestCase):
     fields = {"sound": b"\0\xff", "seed": 3, "odd": odd}
     first, second = self._ask(process, "Hi", **fields)
     self.assertNotEqual(first.pop("pid"), os.getpid())
-    self.assertEqual(first, {"input": "Hi", **fields})
+    self.assertEqual(first, {"audio": b"", "input": "Hi", **fields})
     self.assertEqual(second, {"audio": b"\0\xff\0\xff"})
 
   def test_only_a_failure_loads_the_model_again(self):
@@ -134,7 +134,7 @@ class RunnerProcessTest(absltest.TestCase):
     process = self._start()
     pieces = self._ask(process, "long")
     pid = next(pieces)["pid"]
-    self.assertEqual(next(pieces), {"more": 1})
+    self.assertEqual(next(pieces), {"audio": b""})
     pieces.close()
     self.assertEqual(self.log.read_text(), "stopped ")
     self.assertEqual(self._pid(process), pid)
