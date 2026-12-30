@@ -76,7 +76,10 @@ APIS = {
 }
 
 # Runners of LiteRT CLI itself, as "module:class" by name.
-_BUILTIN = {"omni": "litert_cli.runners.omni:OmniRunner"}
+_BUILTIN = {
+    "omni": "litert_cli.runners.omni:OmniRunner",
+    "tensor-api": "litert_cli.runners.tensor_api:TensorApiRunner",
+}
 
 
 class Error(Exception):

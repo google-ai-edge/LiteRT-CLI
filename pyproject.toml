@@ -61,6 +61,7 @@ Homepage = "https://github.com/google-ai-edge/LiteRT-CLI"
 [project.optional-dependencies]
 test = [
     "pytest",
+    "litert-cli[tensor-api]",
 ]
 compile = [
     "ai-edge-litert-sdk-qualcomm-nightly",
@@ -87,6 +88,12 @@ visualize = [
 ]
 lm = [
     "litert-lm-nightly",
+]
+# Not in `all` yet: the program that it needs is not released.
+tensor-api = [
+    "jinja2>=3.1.6",  # Earlier ones let templates out of the sandbox.
+    "llguidance>=1",
+    "tokenizers<1",
 ]
 asr = [
     "librosa",
