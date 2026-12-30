@@ -15,14 +15,12 @@
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import pathlib
 import platform
 import sys
 from unittest import mock
-import wave
 
 from absl.testing import absltest
 import huggingface_hub
@@ -92,86 +90,103 @@ class OmniTest(absltest.TestCase):
     pathlib.Path(local_dir).mkdir(parents=True)
     (pathlib.Path(local_dir) / file).touch()
 
-  def _load(self, model: str, accelerator: str | None = None) -> runners.Model:
+  def _load(self, model: str, accelerator: str | None = None) -> runners.Engine:
     match = runners.find(model)
     self.assertEqual(match.name, "omni")
-    loaded = match.runner.load(model, accelerator)
+    loaded = match.runner.load(model, runners.Settings(accelerator))
     self.addCleanup(loaded.close)
     return loaded
 
   def _logged(self) -> list[str]:
     return self.log.read_text().splitlines()
 
-  def test_tasks(self):
+  def test_apis(self):
     file = self.dir / "kokoro_int8_fp16.litertlm"
     self.assertIsNone(runners.find(str(file)))
     file.touch()
-    for model, task in (
-        (_WHISPER, runners.TRANSCRIPTION),
-        (_KOKORO.lower(), runners.SPEECH),
-        (str(file), runners.SPEECH),
-        (_BONSAI, runners.IMAGE),
+    for model, api in (
+        (_WHISPER, runners.AUDIO_TRANSCRIPTIONS),
+        (_KOKORO.lower(), runners.AUDIO_SPEECH),
+        (str(file), runners.AUDIO_SPEECH),
+        (_BONSAI, runners.IMAGES_GENERATIONS),
     ):
-      self.assertEqual(runners.find(model).task, task)
+      self.assertEqual(list(runners.find(model).info.apis), [api])
     self.assertIsNone(runners.find("litert-community/gemma-4-E2B-it-litert-lm"))
 
   def test_transcription(self):
-    model = self._load(_WHISPER)
-    inputs = runners.Inputs(audio=b"abc", options={"language": "en"})
-    self.assertEqual(model.run(inputs).text, "Hello there.")
+    engine = self._load(_WHISPER)
+    answer = engine.audio_transcriptions({"file": b"abc", "language": "en"})
+    self.assertEqual(list(answer), [{"text": " Hello"}, {"text": " there."}])
     self.assertEqual(
         json.loads(self._logged()[1]),
         {"id": 1, "language": "en", "audio_file": "YWJj"},
     )
 
-  def test_speech_is_one_file_and_the_model_stays_loaded(self):
-    model = self._load(_KOKORO)
+  def test_speech_comes_in_pieces_and_the_model_stays_loaded(self):
+    engine = self._load(_KOKORO)
+    piece = {"audio": bytes(8), "sample_rate": 24000}
     for _ in range(2):
-      answer = model.run(
-          runners.Inputs(text="Hi", options={"voice": "af_heart"})
-      )
-      with wave.open(io.BytesIO(answer.audio)) as f:
-        self.assertEqual((f.getframerate(), f.getnframes()), (24000, 8))
+      answer = engine.audio_speech({"input": "Hi", "voice": "af_heart"})
+      self.assertEqual(list(answer), [piece, piece])
     self.assertLen(self._logged(), 3)
 
+  def test_the_rest_of_an_answer_is_not_for_the_next_request(self):
+    engine = self._load(_KOKORO)
+    answer = engine.audio_speech({"input": "Hi"})
+    next(answer)
+    answer.close()
+    self.assertLen(list(engine.audio_speech({"input": "Hi"})), 2)
+
   def test_voice_and_language_fit(self):
-    model = self._load(_KOKORO)
-    for options, voice, language in (
+    engine = self._load(_KOKORO)
+    for fields, voice, language in (
         ({}, None, None),
         ({"voice": "bf_emma"}, "bf_emma", "en-GB"),
         ({"voice": "heart"}, "af_heart", "en-US"),
         ({"language": "en-GB"}, "bf_emma", "en-GB"),
         ({"language": "ja"}, None, "ja"),
     ):
-      with self.subTest(options):
-        model.run(runners.Inputs(text="Hi", options=options))
+      with self.subTest(fields):
+        list(engine.audio_speech({"input": "Hi", **fields}))
         request = json.loads(self._logged()[-1])
         self.assertEqual(request.get("voice"), voice)
         self.assertEqual(request.get("language"), language)
 
   def test_images(self):
-    model = self._load(_BONSAI)
-    answer = model.run(runners.Inputs(text="fox", options={"width": 256}))
-    self.assertEqual(answer.image, b"PNG")
+    engine = self._load(_BONSAI)
+    answer = engine.images_generations(
+        {"prompt": "fox", "size": "256x128", "seed": 0}
+    )
+    self.assertEqual(list(answer), [{"image": b"PNG"}])
+    self.assertEqual(
+        json.loads(self._logged()[-1]),
+        {"id": 1, "text": "fox", "width": 256, "height": 128, "seed": 0},
+    )
 
   def test_wrong_requests_do_not_reach_the_program(self):
-    model = self._load(_KOKORO)
-    for options, message in (
-        ({"voice": "/etc/passwd"}, "Voices: af_heart, bf_emma"),
-        ({"width": 8}, "has no option width"),
+    engine = self._load(_KOKORO)
+    for method, request, message in (
+        ("audio_speech", {"voice": "/etc/passwd"}, "Voices: af_heart, bf_emma"),
+        ("audio_speech", {"voice": {"id": "a"}}, "voice must be text"),
+        ("images_generations", {"size": "big"}, "like 512x512"),
+        ("images_generations", {"size": "0x64"}, "like 512x512"),
+        ("images_generations", {"steps": 0}, "steps must be"),
+        ("images_generations", {"seed": [1]}, "seed must be"),
+        ("images_generations", {"seed": True}, "seed must be"),
     ):
-      with self.assertRaisesRegex(ValueError, message):
-        model.run(runners.Inputs(text="Hi", options=options))
+      with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+        ask = getattr(engine, method)
+        next(ask({"input": "Hi", "prompt": "fox", **request}))
     self.assertLen(self._logged(), 1)
 
   def test_errors(self):
-    model = self._load(_KOKORO)
+    engine = self._load(_KOKORO)
     with self.assertRaisesRegex(ValueError, "cannot say this"):
-      model.run(runners.Inputs(text="bad"))
-    self.assertIsNotNone(model.run(runners.Inputs(text="Hi")).audio)
+      next(engine.audio_speech({"input": "bad"}))
+    self.assertLen(list(engine.audio_speech({"input": "Hi"})), 2)
     for _ in range(2):
       with self.assertRaisesRegex(runners.Error, "exit code 1.*\n.*memory"):
-        model.run(runners.Inputs(text="crash"))
+        next(engine.audio_speech({"input": "crash"}))
     with self.assertRaisesRegex(runners.Error, "no NPU here"):
       self._load(_KOKORO, "npu")
 

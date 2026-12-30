@@ -786,7 +786,7 @@ litert run litert-community/Kokoro-82M --prompt "Hello!" \
 
 # A picture
 litert run litert-community/Bonsai-Image-ternary-4B --prompt "A red fox" \
-  --model-params width=512 --model-params height=512 --output fox.png
+  --model-params size=256x256 --output fox.png
 
 # All of them and a chat model on one server
 litert serve litert-community/gemma-4-E2B-it-litert-lm \
@@ -795,14 +795,18 @@ litert serve litert-community/gemma-4-E2B-it-litert-lm \
 
 The server answers `/v1/audio/transcriptions`, `/v1/audio/speech` (WAV) and
 `/v1/images/generations` (PNG as `b64_json`) of the OpenAI API. Each of these
-models has a process of its own.
+models has a process of its own. Fields that a model does not have are an error.
 
-A package can add a runner for other models, without a change to LiteRT CLI. It
-has a class with two methods, `match` and `load`, and names it in the entry
-point group `litert_cli.runners`. See `examples/runner_plugin` for one that runs
-two `.tflite` files:
+A package can add a runner for other models, without a change to LiteRT CLI. The
+runner says which models it knows and loads an engine. The methods of the engine
+have the names of the OpenAI API: `/v1/audio/speech` is `audio_speech`, with the
+same fields. `litert_cli/runners/__init__.py` describes the interface.
+
+`examples/runner_plugin` is a whole package in 40 lines. It has no real model:
+it reads a text aloud as beeps.
 
 ```bash
 pip install ./examples/runner_plugin
-litert run litert-community/wav2vec2-base-960h-LiteRT --input speech.wav
+litert run example/beeps --prompt "Hello"
+litert serve example/beeps
 ```

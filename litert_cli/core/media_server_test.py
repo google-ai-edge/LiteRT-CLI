@@ -18,11 +18,13 @@ from __future__ import annotations
 import base64
 import http.client
 import http.server
+import io
 import json
 import os
 import socket
 import threading
 from unittest import mock
+import wave
 
 from absl.testing import absltest
 from litert_cli import runners
@@ -89,21 +91,26 @@ class MediaServerTest(absltest.TestCase):
     self.addCleanup(server.shutdown)
 
   def _serve(self, chat_port: int | None):
-    process = mock.Mock(run=self._run)
+    process = mock.Mock(ask=self._answer)
     media = {
-        "ear": media_server.Media(runners.TRANSCRIPTION, process),
-        "voice": media_server.Media(runners.SPEECH, process),
-        "brush": media_server.Media(runners.IMAGE, process),
+        name: media_server.Media(runners.ModelInfo(apis=apis), process)
+        for name, apis in (
+            ("ear", {runners.AUDIO_TRANSCRIPTIONS: ["language"]}),
+            ("voice", {runners.AUDIO_SPEECH: ["voice"]}),
+            ("one-voice", {runners.AUDIO_SPEECH: []}),
+            ("brush", {runners.IMAGES_GENERATIONS: ["seed", "size"]}),
+        )
     }
     server = media_server.Server("127.0.0.1", 0, media, chat_port)
     self._start(server)
     return server
 
-  def _run(self, inputs: runners.Inputs) -> runners.Outputs:
-    self.asked.append(inputs)
+  def _answer(self, api: str, request):
+    self.asked.append((api, request))
     if self.failure:
       raise self.failure
-    return runners.Outputs(text="hello", audio=b"RIFF", image=b"PNG")
+    yield {"text": " hel", "audio": b"\1\0", "sample_rate": 8000}
+    yield {"text": "lo", "audio": b"\2\0", "image": b"PNG"}
 
   def _ask(self, path, body=None, headers=None, method="POST", server=None):
     connection = http.client.HTTPConnection(
@@ -134,17 +141,27 @@ class MediaServerTest(absltest.TestCase):
     path = "/v1/audio/transcriptions"
     status, body = self._ask(path, *self._form(sound, model="ear"))
     self.assertEqual((status, json.loads(body)), (200, {"text": "hello"}))
-    self.assertEqual(self.asked, [runners.Inputs(audio=sound)])
+    api = runners.AUDIO_TRANSCRIPTIONS
+    self.assertEqual(self.asked, [(api, {"file": sound})])
     form = self._form(b"x", model="ear", language="en", response_format="text")
     self.assertEqual(self._ask(path, *form), (200, b"hello\n"))
-    self.assertEqual(self.asked[1].options, {"language": "en"})
+    self.assertEqual(self.asked[1], (api, {"file": b"x", "language": "en"}))
 
   def test_speech(self):
     body = {"model": "voice", "input": "Hi", "voice": "a", "speed": 1.0}
-    self.assertEqual(self._ask("/v1/audio/speech", body), (200, b"RIFF"))
+    status, sound = self._ask("/v1/audio/speech", {**body, "user": "me"})
+    self.assertEqual(status, 200)
+    with wave.open(io.BytesIO(sound)) as f:
+      self.assertEqual((f.getframerate(), f.getnchannels()), (8000, 1))
+      self.assertEqual(f.readframes(9), b"\1\0\2\0")
     self.assertEqual(
-        self.asked, [runners.Inputs(text="Hi", options={"voice": "a"})]
+        self.asked, [(runners.AUDIO_SPEECH, {"input": "Hi", "voice": "a"})]
     )
+
+  def test_a_model_with_one_voice(self):
+    body = {"model": "one-voice", "input": "Hi", "voice": "alloy"}
+    self.assertEqual(self._ask("/v1/audio/speech", body)[0], 200)
+    self.assertEqual(self.asked, [(runners.AUDIO_SPEECH, {"input": "Hi"})])
 
   def test_images(self):
     body = {"model": "brush", "prompt": "fox", "n": 2, "size": "64x32"}
@@ -152,13 +169,14 @@ class MediaServerTest(absltest.TestCase):
     self.assertEqual(status, 200)
     image = {"b64_json": base64.b64encode(b"PNG").decode()}
     self.assertEqual(json.loads(answer)["data"], [image, image])
-    self.assertEqual(
-        [i.options for i in self.asked],
-        [{"width": 64, "height": 32}, {"width": 64, "height": 32, "seed": 1}],
-    )
-    body = {"model": "brush", "prompt": "fox", "seed": 0}
+    ask = {"prompt": "fox", "size": "64x32"}
+    self.assertEqual([a[1] for a in self.asked], [ask, {**ask, "seed": 1}])
+    body = {"model": "brush", "prompt": "fox", "seed": 0, "size": "auto"}
     self.assertEqual(self._ask("/v1/images/generations", body)[0], 200)
-    self.assertEqual(self.asked[2].options, {"seed": 0})
+    self.assertEqual(self.asked[2][1], {"prompt": "fox", "seed": 0})
+    body = {"model": "brush", "prompt": "auto", "seed": 2**31 - 1, "n": 2}
+    self.assertEqual(self._ask("/v1/images/generations", body)[0], 200)
+    self.assertEqual(self.asked[4][1], {"prompt": "auto", "seed": 0})
 
   def test_wrong_requests(self):
     speech, images = "/v1/audio/speech", "/v1/images/generations"
@@ -171,15 +189,13 @@ class MediaServerTest(absltest.TestCase):
         (speech, {**ask, "input": " "}, 400, "input is missing"),
         (speech, {**ask, "response_format": "mp3"}, 400, "can only be wav"),
         (speech, {**ask, "speed": 2}, 400, "speed can only be 1"),
-        (images, {**draw, "size": "big"}, 400, "like 512x512"),
+        (speech, {**ask, "input": ["Hi"]}, 400, "input must be text"),
+        (speech, {**ask, "instructions": "sing"}, 400, "It knows: voice"),
         (images, {**draw, "n": 50}, 400, "from 1 to 4"),
+        (images, {**draw, "seed": "x"}, 400, "seed must be"),
         (images, {**draw, "n": 0}, 400, "n must be"),
         (images, {**draw, "n": True}, 400, "n must be"),
-        (images, {**draw, "seed": [1], "n": 2}, 400, "seed must be"),
-        (images, {**draw, "steps": 0}, 400, "steps must be"),
-        (images, {**draw, "size": "0x64"}, 400, "like 512x512"),
         (speech, {**ask, "speed": True}, 400, "speed can only be 1"),
-        (speech, {**ask, "voice": {"id": "a"}}, 400, "voice must be text"),
         (images, {**draw, "response_format": "url"}, 400, "b64_json"),
         ("/v1/audio/transcriptions", ask, 400, "multipart/form-data"),
     ):
@@ -253,8 +269,8 @@ class MediaServerTest(absltest.TestCase):
 
   def test_models_of_both_are_listed(self):
     for server, expected in (
-        (self.server, ["chat", "ear", "voice", "brush"]),
-        (self._serve(None), ["ear", "voice", "brush"]),
+        (self.server, ["chat", "ear", "voice", "one-voice", "brush"]),
+        (self._serve(None), ["ear", "voice", "one-voice", "brush"]),
     ):
       _, body = self._ask("/v1/models", method="GET", server=server)
       self.assertEqual([m["id"] for m in json.loads(body)["data"]], expected)

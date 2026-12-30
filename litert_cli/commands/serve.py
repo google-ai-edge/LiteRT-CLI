@@ -202,7 +202,7 @@ def _serve_media(
     host: str,
     port: int,
     media: dict[str, runners.Match],
-    accelerator: str | None,
+    settings: runners.Settings,
     chat_args: Callable[[int], Sequence[str]] | None,
 ) -> None:
   """Serves speech and image models, with the chat server behind.
@@ -211,12 +211,12 @@ def _serve_media(
     host: Address to listen on.
     port: Port to listen on.
     media: Runners of the models by name.
-    accelerator: Where to run the models, if the user has said so.
+    settings: How to load the models of runners.
     chat_args: Gives the arguments for litert-lm with a port, if there are chat
       models.
   """
-  processes = {m: runner_process.Process(m, accelerator) for m in media}
-  models = {m: media_server.Media(media[m].task, processes[m]) for m in media}
+  processes = {m: runner_process.Process(m, settings) for m in media}
+  models = {m: media_server.Media(media[m].info, processes[m]) for m in media}
   chat = None
   # So that the processes end as well when this one is stopped.
   signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -434,6 +434,7 @@ def serve_cmd(
 
   if media:  # Then the chat server is behind the other one.
     chat = functools.partial(chat_args, "127.0.0.1") if has_chat else None
-    _serve_media(host, port, media, accelerator, chat)
+    settings = runners.Settings(accelerator, context_window)
+    _serve_media(host, port, media, settings, chat)
   else:
     run_litert_lm(chat_args(host, port))

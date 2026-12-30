@@ -19,9 +19,11 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 import pathlib
+from typing import Any
 
 import click
 from litert_cli import runners
+from litert_cli.core import pieces
 
 _PARAMETERS = frozenset((
     "model",
@@ -34,8 +36,14 @@ _PARAMETERS = frozenset((
     "--gpu",
     "--npu",
 ))
-# For each task that writes a file: its name and what is in it.
-_FILES = {runners.SPEECH: "speech.wav", runners.IMAGE: "image.png"}
+# For each API: what its models do, and an input for them.
+_USE = {
+    runners.AUDIO_TRANSCRIPTIONS: (
+        "writes down speech. Give it a sound file: --input speech.wav"
+    ),
+    runners.AUDIO_SPEECH: 'speaks. Give it a text: --prompt "..."',
+    runners.IMAGES_GENERATIONS: 'draws. Give it a text: --prompt "..."',
+}
 
 
 def _number(value: str) -> str | int | float:
@@ -57,29 +65,26 @@ def _free_path(name: str) -> pathlib.Path:
   return path
 
 
-def _inputs(
-    task: str,
+def _request(
+    info: runners.ModelInfo,
     files: Sequence[str],
     prompt: str | None,
-    options: Mapping[str, str],
-) -> runners.Inputs:
-  """Returns the request, after checking that it fits the task."""
-  numbers = {k: _number(v) for k, v in options.items()}
-  if task == runners.TRANSCRIPTION:
-    if len(files) != 1 or prompt is not None:
-      raise click.UsageError(
-          "This model writes down speech. Give it a sound file:"
-          " --input speech.wav"
-      )
-    try:
-      audio = pathlib.Path(files[0]).expanduser().read_bytes()
-    except OSError as e:
-      raise click.ClickException(f"Cannot read {files[0]}: {e.strerror}") from e
-    return runners.Inputs(audio=audio, options=numbers)
-  if files or not prompt:
-    what = "speaks" if task == runners.SPEECH else "draws"
-    raise click.UsageError(f'This model {what}. Give it a text: --prompt "..."')
-  return runners.Inputs(text=prompt, options=numbers)
+) -> tuple[str, dict[str, Any]]:
+  """Returns the API of the model that fits the input, and a request for it."""
+  if len(files) == 1 and prompt is None:
+    if runners.AUDIO_TRANSCRIPTIONS in info.apis:
+      try:
+        sound = pathlib.Path(files[0]).expanduser().read_bytes()
+      except OSError as e:
+        raise click.ClickException(
+            f"Cannot read {files[0]}: {e.strerror}"
+        ) from e
+      return runners.AUDIO_TRANSCRIPTIONS, {"file": sound}
+  elif prompt and not files:
+    for api in info.apis:
+      if api != runners.AUDIO_TRANSCRIPTIONS:
+        return api, {runners.APIS[api]: prompt}
+  raise click.UsageError(f"This model {_USE[next(iter(info.apis))]}")
 
 
 def run(
@@ -112,32 +117,42 @@ def run(
     raise click.UsageError(f"{', '.join(wrong)}: not for this model.")
   if len(accelerators) > 1:
     raise click.UsageError("Choose one accelerator for this model.")
-  inputs = _inputs(match.task, files, prompt, options)
+  api, request = _request(match.info, files, prompt)
+  given = {k: _number(v) for k, v in options.items()}
+  settings = runners.Settings(
+      accelerator=accelerators[0] if accelerators else None,
+      options={k: given.pop(k) for k in match.info.settings if k in given},
+  )
+  if runners.APIS[api] in given:
+    raise click.UsageError(
+        f"--model-params cannot set {runners.APIS[api]}. Use --prompt or"
+        " --input."
+    )
   path = pathlib.Path(output).expanduser() if output else None
   if path and not path.parent.is_dir():
     raise click.ClickException(f"No such folder: {path.parent}")
   try:
-    loaded = match.runner.load(model, accelerators[0] if accelerators else None)
+    request |= given
+    runners.check(match.info, api, request)
+    engine = match.runner.load(model, settings)
     try:
-      answer = loaded.run(inputs)
+      answer = getattr(engine, api)(request)
+      if api == runners.AUDIO_TRANSCRIPTIONS:
+        text = pieces.text(answer)
+        if not path:
+          click.echo(text)
+          return
+        path.write_text(text + "\n", encoding="utf-8")
+      elif api == runners.AUDIO_SPEECH:
+        sound = pieces.wav(answer)
+        path = path or _free_path("speech.wav")
+        path.write_bytes(sound)
+      else:
+        picture = pieces.png(answer)
+        path = path or _free_path("image.png")
+        path.write_bytes(picture)
     finally:
-      loaded.close()
+      engine.close()
   except (ValueError, runners.Error) as e:
     raise click.ClickException(str(e)) from e
-
-  data = {
-      runners.TRANSCRIPTION: answer.text,
-      runners.SPEECH: answer.audio,
-      runners.IMAGE: answer.image,
-  }[match.task]
-  if data is None:
-    raise click.ClickException(f"The runner '{match.name}' gave no answer.")
-  if match.task == runners.TRANSCRIPTION:
-    if not path:
-      click.echo(data)
-      return
-    path.write_text(data + "\n", encoding="utf-8")
-  else:
-    path = path or _free_path(_FILES[match.task])
-    path.write_bytes(data)
   click.echo(f"Wrote {path}")

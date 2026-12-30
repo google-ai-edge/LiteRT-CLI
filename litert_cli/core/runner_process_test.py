@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import sys
 import threading
 import time
@@ -32,35 +33,46 @@ import os
 import time
 from litert_cli import runners
 
-class Model(runners.Model):
-  def run(self, inputs):
+class Engine(runners.Engine):
+  def audio_speech(self, request):
+    text = request["input"]
     print("noise")
     os.write(1, b"more noise\\n")
-    if inputs.text == "wrong":
+    if text == "wrong":
       raise ValueError("cannot say this")
-    if inputs.text == "bug":
+    if text == "bug":
       raise KeyError("oops")
-    if inputs.text == "crash":
+    if text == "crash":
       os._exit(3)
-    if inputs.text == "nothing":
-      return runners.Outputs()
-    if inputs.text == "slow":
+    if text == "slow":
       open(os.environ["LOG"], "a").write("started ")
       time.sleep(60)
-    return runners.Outputs(
-        text=f"{os.getpid()} {inputs.text} {inputs.options}",
-        audio=(inputs.audio or b"") * 2,
-    )
+    yield {"pid": os.getpid(), **request}
+    if text == "long":
+      try:
+        while True:
+          yield {"more": 1}
+      finally:
+        open(os.environ["LOG"], "a").write("stopped ")
+    if text == "stuck":
+      time.sleep(60)
+    yield {"audio": request.get("sound", b"") * 2}
   def close(self):
     open(os.environ["LOG"], "a").write("closed ")
 
-class Runner(runners.Runner):
+class Plain(Engine):
+  def audio_speech(self, request):
+    return iter([{"audio": b"a"}, {"audio": b"b"}])
+
+class Runner(runners.EngineRunner):
+  api_version = 1
   def match(self, model):
-    return "speech" if model in ("mine", "broken") else None
-  def load(self, model, accelerator=None):
+    if model in ("mine", "plain", "broken"):
+      return runners.ModelInfo(apis={"audio_speech": ()})
+  def load(self, model, settings):
     if model == "broken":
-      raise runners.Error(f"no weights for {accelerator}")
-    return Model()
+      raise runners.Error(f"no weights for {settings}")
+    return Plain() if model == "plain" else Engine()
 """
 
 
@@ -87,53 +99,66 @@ class RunnerProcessTest(absltest.TestCase):
         mock.patch.dict(os.environ, PYTHONPATH=path, LOG=str(self.log))
     )
 
-  def _start(self, model: str = "mine", accelerator: str | None = None):
-    process = runner_process.Process(model, accelerator)
+  def _start(self, model: str = "mine", **settings):
+    process = runner_process.Process(model, runners.Settings(**settings))
     self.addCleanup(process.close)
     process.start()
     return process
 
+  def _ask(self, process: runner_process.Process, text: str, **fields):
+    return process.ask("audio_speech", {"input": text, **fields})
+
+  def _pid(self, process: runner_process.Process) -> int:
+    return next(iter(list(self._ask(process, "a"))))["pid"]
+
   def test_requests(self):
     process = self._start()
-    answer = process.run(
-        runners.Inputs(text="Hi", audio=b"\0\xff", options={"seed": 3})
-    )
-    pid, text = answer.text.split(" ", 1)
-    self.assertNotEqual(int(pid), os.getpid())
-    self.assertEqual(text, "Hi {'seed': 3}")
-    self.assertEqual(answer.audio, b"\0\xff\0\xff")
-    self.assertIsNone(answer.image)
+    odd = {"base64": {"a": "?"}}  # Must not be taken for bytes.
+    fields = {"sound": b"\0\xff", "seed": 3, "odd": odd}
+    first, second = self._ask(process, "Hi", **fields)
+    self.assertNotEqual(first.pop("pid"), os.getpid())
+    self.assertEqual(first, {"input": "Hi", **fields})
+    self.assertEqual(second, {"audio": b"\0\xff\0\xff"})
 
   def test_only_a_failure_loads_the_model_again(self):
     process = self._start()
-    pid = process.run(runners.Inputs(text="a")).text.split()[0]
+    pid = self._pid(process)
     with self.assertRaisesRegex(ValueError, "cannot say this"):
-      process.run(runners.Inputs(text="wrong"))
-    self.assertStartsWith(process.run(runners.Inputs(text="a")).text, pid)
+      next(self._ask(process, "wrong"))
+    self.assertEqual(self._pid(process), pid)
     with self.assertRaisesRegex(runners.Error, "oops"):
-      process.run(runners.Inputs(text="bug"))
-    self.assertNotIn(pid, process.run(runners.Inputs(text="a")).text)
+      next(self._ask(process, "bug"))
+    self.assertNotEqual(self._pid(process), pid)
+
+  def test_closing_the_iterator_stops_the_engine(self):
+    process = self._start()
+    pieces = self._ask(process, "long")
+    pid = next(pieces)["pid"]
+    self.assertEqual(next(pieces), {"more": 1})
+    pieces.close()
+    self.assertEqual(self.log.read_text(), "stopped ")
+    self.assertEqual(self._pid(process), pid)
 
   def test_a_crash_is_reported_and_the_model_starts_again(self):
     process = self._start()
     with self.assertRaisesRegex(runners.Error, "exit code 3"):
-      process.run(runners.Inputs(text="crash"))
-    self.assertIn("a {}", process.run(runners.Inputs(text="a")).text)
+      next(self._ask(process, "crash"))
+    self.assertGreater(self._pid(process), 0)
 
   def test_a_model_that_cannot_be_loaded(self):
-    for args, message in (
-        (("broken", "gpu"), "no weights for gpu"),
-        (("other",), "No runner knows other"),
-    ):
-      with self.assertRaisesRegex(runners.Error, message):
-        self._start(*args)
+    settings = {"accelerator": "gpu", "context_window": 9, "options": {"a": 1}}
+    message = re.escape(f"no weights for {runners.Settings(**settings)}")
+    with self.assertRaisesRegex(runners.Error, message):
+      self._start("broken", **settings)
+    with self.assertRaisesRegex(runners.Error, "No runner knows other"):
+      self._start("other")
 
   def test_threads_share_a_model(self):
     process = self._start()
     texts = {}
 
     def ask(i: int) -> None:
-      texts[i] = process.run(runners.Inputs(text=f"t{i}")).text
+      texts[i] = list(self._ask(process, f"t{i}"))[0]["input"]
 
     threads = [threading.Thread(target=ask, args=(i,)) for i in range(8)]
     for t in threads:
@@ -141,12 +166,29 @@ class RunnerProcessTest(absltest.TestCase):
     for t in threads:
       t.join()
     for i in range(8):
-      self.assertIn(f" t{i} ", texts[i])
+      self.assertEqual(texts[i], f"t{i}")
+
+  def test_an_answer_can_be_any_iterator(self):
+    process = self._start("plain")
+    for _ in range(2):  # The process goes on.
+      pieces = list(self._ask(process, "a"))
+      self.assertEqual(pieces, [{"audio": b"a"}, {"audio": b"b"}])
+
+  def test_an_engine_that_does_not_stop_is_replaced(self):
+    process = self._start()
+    pid = self._pid(process)
+    with mock.patch.object(runner_process, "_CANCEL_SECONDS", 0.5):
+      pieces = self._ask(process, "stuck")
+      next(pieces)
+      start = time.monotonic()
+      pieces.close()
+      self.assertNotEqual(self._pid(process), pid)
+    self.assertLess(time.monotonic() - start, 30)
 
   def test_the_model_is_closed(self):
     process = self._start()
     with self.assertRaisesRegex(runners.Error, "oops"):
-      process.run(runners.Inputs(text="bug"))
+      next(self._ask(process, "bug"))
     self.assertEqual(self.log.read_text(), "closed ")
     process.start()
     process.close()
@@ -154,9 +196,9 @@ class RunnerProcessTest(absltest.TestCase):
 
   def test_start_twice(self):
     process = self._start()
-    pid = process.run(runners.Inputs(text="a")).text.split()[0]
+    pid = self._pid(process)
     process.start()
-    self.assertStartsWith(process.run(runners.Inputs(text="a")).text, pid)
+    self.assertEqual(self._pid(process), pid)
 
   def test_close_during_a_request(self):
     process = self._start()
@@ -164,7 +206,7 @@ class RunnerProcessTest(absltest.TestCase):
 
     def ask() -> None:
       try:
-        process.run(runners.Inputs(text="slow"))
+        next(self._ask(process, "slow"))
       except runners.Error as e:
         errors.append(str(e))
 
@@ -177,20 +219,15 @@ class RunnerProcessTest(absltest.TestCase):
     self.assertLen(errors, 1)
     self.assertIn("closed", self.log.read_text())
 
-  def test_no_answer(self):
-    process = self._start()
-    with self.assertRaisesRegex(runners.Error, "gave no answer"):
-      process.run(runners.Inputs(text="nothing"))
-
   def test_an_interrupted_request_ends_the_process(self):
     process = self._start()
-    pid = process.run(runners.Inputs(text="a")).text.split()[0]
+    pid = self._pid(process)
     with mock.patch.object(process, "_answer", side_effect=KeyboardInterrupt):
       with self.assertRaises(KeyboardInterrupt):
-        process.run(runners.Inputs(text="old"))
-    text = process.run(runners.Inputs(text="new")).text
-    self.assertIn(" new ", text)
-    self.assertNotIn(pid, text)
+        next(self._ask(process, "old"))
+    first, _ = self._ask(process, "new")
+    self.assertEqual(first["input"], "new")
+    self.assertNotEqual(first["pid"], pid)
 
   def test_close_frees_the_pipes(self):
     process = self._start()
@@ -199,13 +236,13 @@ class RunnerProcessTest(absltest.TestCase):
     self.assertTrue(child.stdin.closed and child.stdout.closed)
 
   def test_an_answer_that_is_not_json(self):
-    process = runner_process.Process("mine")
+    process = runner_process.Process("mine", runners.Settings())
     process._argv = [sys.executable, "-c", "print('noise')"]  # pylint: disable=protected-access
     with self.assertRaisesRegex(runners.Error, "answer that is wrong"):
       process.start()
 
   def test_half_an_answer(self):
-    process = runner_process.Process("mine")
+    process = runner_process.Process("mine", runners.Settings())
     process._argv = [sys.executable, "-c", "print('half', end='')"]  # pylint: disable=protected-access
     with self.assertRaisesRegex(runners.Error, "exit code 0"):
       process.start()
@@ -214,7 +251,7 @@ class RunnerProcessTest(absltest.TestCase):
     process = self._start()
     process.close()
     with self.assertRaisesRegex(runners.Error, "stopping"):
-      process.run(runners.Inputs(text="a"))
+      next(self._ask(process, "a"))
 
 
 if __name__ == "__main__":

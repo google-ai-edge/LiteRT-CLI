@@ -13,100 +13,164 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Runners: how `litert` runs models that are neither .tflite nor chat models.
+"""Runners: plugins that bring models to `litert run` and `litert serve`.
 
 This interface is experimental and may change.
 
-A runner says which models it knows and loads them. LiteRT CLI does the rest:
-options, files, and the API of `litert serve`. A package adds a runner with an
-entry point:
+A package adds a runner with an entry point:
 
   [project.entry-points."litert_cli.runners"]
-  my-runner = "my_package:MyRunner"   # a subclass of Runner
+  my-runner = "my_package:MyRunner"   # a subclass of EngineRunner
 
-After `pip install my-package`, `litert run` and `litert serve` use it. No code
-of LiteRT CLI has to change.
+After `pip install my-package`, its models work. No code of LiteRT CLI has to
+change. This is a whole runner:
+
+  class MyEngine(runners.Engine):
+
+    def audio_speech(self, request):
+      yield {"audio": speak(request["input"]), "sample_rate": 24000}
+
+  class MyRunner(runners.EngineRunner):
+    api_version = 1
+
+    def match(self, model):
+      if model == "my-org/my-model":
+        return runners.ModelInfo(apis={"audio_speech": ()})
+
+    def load(self, model, settings):
+      return MyEngine()
+
+The names are those of the OpenAI API: `/v1/audio/speech` is `audio_speech`, and
+its requests have the same fields. An engine has the methods for what its model
+can do. LiteRT CLI does the rest: options, files, HTTP, and a process for each
+model.
 """
 
 from __future__ import annotations
 
 import abc
-from collections.abc import Mapping
+from collections.abc import Collection, Iterator, Mapping
 import dataclasses
 import importlib
 import importlib.metadata
+from typing import Any
 
 import click
 
 ENTRY_POINT_GROUP = "litert_cli.runners"
 
-TRANSCRIPTION = "transcription"  # Speech to text.
-SPEECH = "speech"  # Text to speech.
-IMAGE = "image"  # Text to a picture.
-TASKS = (TRANSCRIPTION, SPEECH, IMAGE)
+# The version of this interface. It changes only if runners have to change. New
+# methods, fields and APIs that a runner can leave out do not change it.
+API_VERSION = 1
+
+AUDIO_TRANSCRIPTIONS = "audio_transcriptions"
+AUDIO_SPEECH = "audio_speech"
+IMAGES_GENERATIONS = "images_generations"
+# What LiteRT CLI has, each with the field that a request always has.
+APIS = {
+    AUDIO_TRANSCRIPTIONS: "file",
+    AUDIO_SPEECH: "input",
+    IMAGES_GENERATIONS: "prompt",
+}
 
 # Runners of LiteRT CLI itself, as "module:class" by name.
 _BUILTIN = {"omni": "litert_cli.runners.omni:OmniRunner"}
-
-
-@dataclasses.dataclass(frozen=True)
-class Inputs:
-  """What a model gets.
-
-  Attributes:
-    text: What to say or to draw.
-    audio: A sound file: WAV, and what else the runner can read.
-    options: More settings by name, such as `voice`, `language`, `width`,
-      `height`, `steps` and `seed`. A runner reports those it does not know.
-  """
-
-  text: str | None = None
-  audio: bytes | None = None
-  options: Mapping[str, str | int | float] = dataclasses.field(
-      default_factory=dict
-  )
-
-
-@dataclasses.dataclass(frozen=True)
-class Outputs:
-  """What a model answers: the field that belongs to its task."""
-
-  text: str | None = None
-  audio: bytes | None = None  # A WAV file.
-  image: bytes | None = None  # A PNG file.
 
 
 class Error(Exception):
   """A model could not be loaded or has failed. The user sees the message."""
 
 
-class Model(abc.ABC):
-  """A loaded model. It gets one request at a time."""
+@dataclasses.dataclass(frozen=True)
+class ModelInfo:
+  """What a runner says about a model, before it is loaded.
 
-  @abc.abstractmethod
-  def run(self, inputs: Inputs) -> Outputs:
-    """Answers one request.
+  Attributes:
+    apis: The APIs that the model has, by the names of the methods of `Engine`.
+      Each with the fields of a request that it understands, besides the one
+      that is always there. They can be fields that OpenAI does not have, such
+      as `steps`. Other fields are an error for the user, so that nothing is
+      ignored in silence.
+    settings: Names of further settings for loading the model, which come in
+      `Settings.options`.
+  """
 
-    Args:
-      inputs: The request.
+  apis: Mapping[str, Collection[str]]
+  settings: Collection[str] = ()
 
-    Raises:
-      ValueError: If the request is wrong. The model can be used again.
-      Error: If the model has failed. It is closed then, and `litert serve`
-      loads
-        it again for the next request.
-    """
+
+@dataclasses.dataclass(frozen=True)
+class Settings:
+  """How the user wants a model to be loaded.
+
+  Attributes:
+    accelerator: "cpu", "gpu" or "npu", or None if the runner should choose.
+    context_window: Longest conversation in tokens, or None for the default.
+    options: Those of `ModelInfo.settings` that the user has set.
+  """
+
+  accelerator: str | None = None
+  context_window: int | None = None
+  options: Mapping[str, str | int | float] = dataclasses.field(
+      default_factory=dict
+  )
+
+
+class Engine:
+  """A loaded model. It gets one request at a time.
+
+  There is a method for each API; a subclass has those that `ModelInfo.apis`
+  names. All take a request with the field names of the OpenAI API and yield the
+  answer in one or more pieces, as soon as they are there:
+
+    method                fields always there   a piece
+    audio_transcriptions  file: bytes           text: str
+    audio_speech          input: str            audio: bytes, sample_rate: int
+    images_generations    prompt: str           image: bytes, a PNG file
+
+  The texts of all pieces together are the answer. So is the audio, which has
+  one channel and 16 bits, little-endian, without the header of a file.
+
+  Whoever closes the iterator early does not want the rest. The engine should
+  stop then, and be ready for the next request.
+
+  They raise ValueError if the request is wrong; the engine can be used again.
+  They raise Error if the engine has failed. It is closed then, and
+  `litert serve` loads the model again for the next request.
+  """
+
+  def audio_transcriptions(
+      self, request: Mapping[str, Any]
+  ) -> Iterator[Mapping[str, Any]]:
+    raise NotImplementedError
+
+  def audio_speech(
+      self, request: Mapping[str, Any]
+  ) -> Iterator[Mapping[str, Any]]:
+    raise NotImplementedError
+
+  def images_generations(
+      self, request: Mapping[str, Any]
+  ) -> Iterator[Mapping[str, Any]]:
+    raise NotImplementedError
 
   def close(self) -> None:
-    """Frees what the model holds."""
+    """Frees what the engine holds."""
 
 
 class Runner(abc.ABC):
-  """Knows and loads some models. Made without arguments."""
+  """Knows some models. Made without arguments; see `EngineRunner`.
+
+  Attributes:
+    api_version: The version of this interface that the runner is made for, as a
+      number and not as `API_VERSION`. A runner for another version is not used.
+  """
+
+  api_version: int = 0
 
   @abc.abstractmethod
-  def match(self, model: str) -> str | None:
-    """Returns the task of a model, or None if this runner does not know it.
+  def match(self, model: str) -> ModelInfo | None:
+    """Returns what the model can do, or None if this runner does not know it.
 
     This is asked for every model, so it must be fast and must not download
     anything or import large packages.
@@ -115,13 +179,17 @@ class Runner(abc.ABC):
       model: What the user gave: a Hugging Face repo id, a path or a name.
     """
 
+
+class EngineRunner(Runner):
+  """Loads its models as an `Engine`."""
+
   @abc.abstractmethod
-  def load(self, model: str, accelerator: str | None = None) -> Model:
-    """Loads a model for which `match` gave a task. May download it first.
+  def load(self, model: str, settings: Settings) -> Engine:
+    """Loads a model that `match` knows. May download it first.
 
     Args:
       model: As for `match`.
-      accelerator: "cpu", "gpu" or "npu", or None if the runner should choose.
+      settings: How to load it.
 
     Raises:
       Error: If that does not work.
@@ -133,23 +201,39 @@ class Match:
   """A runner that knows a model."""
 
   name: str
-  task: str
   runner: Runner
+  info: ModelInfo
+
+
+def check(info: ModelInfo, api: str, request: Mapping[str, Any]) -> None:
+  """Raises ValueError if a request has fields that the model does not know."""
+  known = sorted(info.apis[api])
+  unknown = sorted(set(request) - {APIS[api], *known})
+  if unknown:
+    raise ValueError(
+        f"This model does not know {', '.join(unknown)}. "
+        + (f"It knows: {', '.join(known)}." if known else "It has no options.")
+    )
+
+
+def _warn(message: str) -> None:
+  click.secho(f"Warning: {message}", fg="yellow", err=True)
 
 
 def _load_class(name: str, load) -> Runner | None:
-  """Returns a runner, or None with a warning if its package is broken."""
+  """Returns a runner, or None with a warning if it cannot be used."""
   try:
     runner = load()()
     if not isinstance(runner, Runner):
       raise TypeError("not a subclass of litert_cli.runners.Runner")
+    if runner.api_version != API_VERSION:
+      raise TypeError(
+          f"made for version {runner.api_version} of the interface, but this is"
+          f" version {API_VERSION}. Update its package or LiteRT CLI"
+      )
     return runner
   except Exception as e:  # pylint: disable=broad-exception-caught
-    click.secho(
-        f"Warning: cannot use the runner '{name}': {type(e).__name__}: {e}",
-        fg="yellow",
-        err=True,
-    )
+    _warn(f"cannot use the runner '{name}': {type(e).__name__}: {e}")
     return None
 
 
@@ -178,16 +262,14 @@ def find(model: str) -> Match | None:
     if runner is None:
       continue
     try:
-      task = runner.match(model)
-      if task is not None and task not in TASKS:
-        raise ValueError(f"unknown task {task!r}")
+      info = runner.match(model)
+      if info is None:
+        continue
+      # Others are for a later LiteRT CLI.
+      apis = {k: v for k, v in info.apis.items() if k in APIS}
+      if not apis:
+        raise ValueError(f"no known API among {list(info.apis)}")
+      return Match(name, runner, dataclasses.replace(info, apis=apis))
     except Exception as e:  # pylint: disable=broad-exception-caught
-      click.secho(
-          f"Warning: the runner '{name}' failed: {type(e).__name__}: {e}",
-          fg="yellow",
-          err=True,
-      )
-      continue
-    if task is not None:
-      return Match(name, task, runner)
+      _warn(f"the runner '{name}' failed: {type(e).__name__}: {e}")
   return None

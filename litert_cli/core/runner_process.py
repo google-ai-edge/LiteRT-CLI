@@ -13,21 +13,23 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Runs the model of a runner in a process of its own, for `litert serve`.
+"""Runs an `Engine` in a process of its own, for `litert serve`.
 
 A model that crashes does not take the server along, and gives its memory back
-when it ends. The process is this module with the name of the model. It takes
-and answers one JSON object a line.
+when it ends. The process is this module with the name of the model. It takes a
+request as one line of JSON and answers with a line for each piece, then with
+`{"done": true}`. The line `cancel` ends a request early.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 import json
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -36,36 +38,38 @@ from typing import Any
 
 from litert_cli import runners
 
-_BYTES = ("audio", "image")
+_CANCEL_SECONDS = 10  # Longer than most engines need for a piece.
 
 
-def _encode(value: Any) -> str:
-  """Returns `Inputs` or `Outputs` as a line of JSON."""
-  fields = {k: v for k, v in vars(value).items() if v is not None}
-  for name in _BYTES:
-    if name in fields:
-      fields[name] = base64.b64encode(fields[name]).decode("ascii")
-  if "options" in fields:
-    fields["options"] = dict(fields["options"])
-  return json.dumps(fields)
+def _pack(fields: Mapping[str, Any]) -> dict[str, Any]:
+  """Returns the fields of a request or a piece in a form for JSON."""
+  binary = {k: v for k, v in fields.items() if isinstance(v, bytes)}
+  return {
+      "json": {k: v for k, v in fields.items() if k not in binary},
+      "base64": {
+          k: base64.b64encode(v).decode("ascii") for k, v in binary.items()
+      },
+  }
 
 
-def _decode(kind: type[Any], fields: dict[str, Any]) -> Any:
-  for name in _BYTES:
-    if name in fields:
-      fields[name] = base64.b64decode(fields[name])
-  return kind(**fields)
+def _unpack(packed: Mapping[str, Any]) -> dict[str, Any]:
+  binary = {k: base64.b64decode(v) for k, v in packed["base64"].items()}
+  return {**packed["json"], **binary}
 
 
 class Process:
-  """A model in a process of its own. Threads can share it."""
+  """An engine in a process of its own. Threads can share it."""
 
-  def __init__(self, model: str, accelerator: str | None = None):
+  def __init__(self, model: str, settings: runners.Settings):
     self._model = model
-    self._argv = [sys.executable, "-m", "litert_cli.core.runner_process"]
-    if accelerator:
-      self._argv.append(f"--accelerator={accelerator}")
-    self._argv += ["--", model]
+    self._argv = [
+        sys.executable,
+        "-m",
+        "litert_cli.core.runner_process",
+        f"--settings={json.dumps(vars(settings), default=dict)}",
+        "--",
+        model,
+    ]
     self._lock = threading.Lock()  # Held for a whole request.
     self._state = threading.Lock()  # For the two fields below.
     self._process: subprocess.Popen[str] | None = None
@@ -117,31 +121,56 @@ class Process:
       raise runners.Error(answer["error"])
     return answer
 
-  def run(self, inputs: runners.Inputs) -> runners.Outputs:
+  def ask(
+      self, api: str, request: Mapping[str, Any]
+  ) -> Iterator[dict[str, Any]]:
     """Answers one request; others wait. Loads a model that failed again.
 
     Args:
-      inputs: The request.
+      api: The method of `Engine` to ask.
+      request: What it gets.
+
+    Yields:
+      The pieces. Closing the iterator ends the request.
 
     Raises:
       ValueError: If the request is wrong.
       runners.Error: If the model has failed.
     """
+    line = json.dumps({"api": api, "request": _pack(request)})
     with self._lock:
       process = self._running()
-      request = _encode(inputs) + "\n"
       try:
-        with contextlib.suppress(OSError):  # `_answer` says that it ended.
-          process.stdin.write(request)
-          process.stdin.flush()
-        return _decode(runners.Outputs, self._answer(process))
-      except ValueError:
-        raise  # Only the request was wrong.
+        _write(process, line)
+        while "done" not in (answer := self._answer(process)):
+          try:
+            yield _unpack(answer["piece"])
+          except GeneratorExit:  # Nobody wants the rest.
+            self._cancel(process)
+            raise
+      except (ValueError, GeneratorExit):
+        raise  # The model is ready for the next request.
       except BaseException:
-        # What the runner started may be gone, even if this process is not. Or
+        # What the engine started may be gone, even if this process is not. Or
         # its answer is still to come, and would be taken for the next one.
         self._drop(process)
         raise
+
+  def _cancel(self, process: subprocess.Popen[str]) -> None:
+    """Ends the request that runs, or the process if that takes too long."""
+    _write(process, "cancel")
+    # The engine only stops between two pieces, and may never give the next one.
+    timer = threading.Timer(_CANCEL_SECONDS, end, [process])
+    timer.start()
+    try:
+      while "done" not in self._answer(process):
+        pass
+    except ValueError:
+      pass
+    except runners.Error:
+      self._drop(process)
+    finally:
+      timer.cancel()
 
   def close(self) -> None:
     """Ends the process, also while it answers."""
@@ -164,6 +193,13 @@ class Process:
     _close_pipes(process)
 
 
+def _write(process: subprocess.Popen[str], line: str) -> None:
+  # If the process has ended, reading its answer says so.
+  with contextlib.suppress(OSError, ValueError):
+    process.stdin.write(line + "\n")
+    process.stdin.flush()
+
+
 def _close_pipes(process: subprocess.Popen[str]) -> None:
   for pipe in (process.stdin, process.stdout):
     with contextlib.suppress(OSError):
@@ -181,18 +217,38 @@ def end(process: subprocess.Popen[str]) -> None:
       process.wait()
 
 
+def _requests() -> Iterator[tuple[dict[str, Any], threading.Event]]:
+  """Yields the requests of stdin, each with an event that is set to end it."""
+  waiting = queue.SimpleQueue()
+
+  def read() -> None:
+    cancelled = threading.Event()
+    for line in sys.stdin:
+      if line.strip() == "cancel":
+        cancelled.set()  # The request that was read last.
+        continue
+      cancelled = threading.Event()
+      waiting.put((json.loads(line), cancelled))
+    cancelled.set()
+    waiting.put(None)
+
+  threading.Thread(target=read, daemon=True).start()
+  while (request := waiting.get()) is not None:
+    yield request
+
+
 def main(argv: Sequence[str] | None = None) -> int:
   """The process: loads a model and answers until stdin ends."""
   parser = argparse.ArgumentParser()
-  parser.add_argument("--accelerator")
+  parser.add_argument("--settings", type=json.loads, default={})
   parser.add_argument("model")
   args = parser.parse_args(argv)
   # What libraries print must not get between the answers.
   answers = os.fdopen(os.dup(1), "w", encoding="utf-8")
   os.dup2(2, 1)
 
-  def say(line: str) -> None:
-    answers.write(line + "\n")
+  def say(**answer: Any) -> None:
+    answers.write(json.dumps(answer) + "\n")
     answers.flush()
 
   # So that the model is closed. Without this, Python ends at once.
@@ -201,26 +257,31 @@ def main(argv: Sequence[str] | None = None) -> int:
   try:
     if match is None:
       raise runners.Error(f"No runner knows {args.model}.")
-    model = match.runner.load(args.model, args.accelerator)
+    engine = match.runner.load(args.model, runners.Settings(**args.settings))
   except Exception as e:  # pylint: disable=broad-exception-caught
-    say(json.dumps({"error": str(e) or type(e).__name__}))
+    say(error=str(e) or type(e).__name__)
     return 1
-  say(json.dumps({"ready": True}))
   try:
-    for line in sys.stdin:
+    say(ready=True)
+    for ask, cancelled in _requests():
       try:
-        answer = model.run(_decode(runners.Inputs, json.loads(line)))
-        if answer == runners.Outputs():
-          raise runners.Error(f"The runner '{match.name}' gave no answer.")
-        say(_encode(answer))
+        pieces = getattr(engine, ask["api"])(_unpack(ask["request"]))
+        if not hasattr(pieces, "close"):  # Not all iterators have it.
+          pieces = (p for p in pieces)
+        with contextlib.closing(pieces):
+          for piece in pieces:
+            say(piece=_pack(piece))
+            if cancelled.is_set():
+              break
+        say(done=True)
       except ValueError as e:
-        say(json.dumps({"wrong": str(e)}))
+        say(wrong=str(e))
       except Exception as e:  # pylint: disable=broad-exception-caught
-        say(json.dumps({"error": str(e) or type(e).__name__}))
+        say(error=str(e) or type(e).__name__)
         break  # The next request gets a new process.
   finally:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    model.close()
+    engine.close()
   return 0
 
 

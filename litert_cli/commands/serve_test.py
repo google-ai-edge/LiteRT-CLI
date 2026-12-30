@@ -276,7 +276,8 @@ class ServeTest(absltest.TestCase):
     self.assertEmpty(self.calls)
 
   def test_speech_models_get_a_server_in_front(self):
-    match = runners.Match("fake", runners.SPEECH, mock.Mock())
+    info = runners.ModelInfo(apis={runners.AUDIO_SPEECH: ()})
+    match = runners.Match("fake", mock.Mock(), info)
     self.enterContext(
         mock.patch.object(
             runners,
@@ -290,14 +291,15 @@ class ServeTest(absltest.TestCase):
     self.assertIn("Models: org/v", output)
     self.assertNotIn("coding agent", output)
     serve_media.assert_called_once_with(
-        "0.0.0.0", 8000, {"org/v": match}, None, None
+        "0.0.0.0", 8000, {"org/v": match}, runners.Settings(), None
     )
     self.assertEmpty(self.calls)
     ensure.assert_not_called()
 
     self._run("org/v", self._file("small.litertlm"), "--accelerator=cpu")
-    host, port, media, accelerator, args = serve_media.call_args.args
-    self.assertEqual((host, port, accelerator), ("127.0.0.1", 9379, "cpu"))
+    host, port, media, settings, args = serve_media.call_args.args
+    self.assertEqual((host, port), ("127.0.0.1", 9379))
+    self.assertEqual(settings, runners.Settings(accelerator="cpu"))
     self.assertEqual(list(media), ["org/v"])
     self.assertEqual(
         args(1234)[:5], ["serve", "--host", "127.0.0.1", "--port", "1234"]

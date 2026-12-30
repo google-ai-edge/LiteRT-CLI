@@ -31,35 +31,45 @@ from litert_cli.core import models as core_models
 from litert_cli.core import utils
 
 
-class _Model(runners.Model):
+class _Engine(runners.Engine):
 
-  def __init__(self, task: str, log: list[object]):
-    self._task = task
+  def __init__(self, log: list[object]):
     self._log = log
 
-  def run(self, inputs: runners.Inputs) -> runners.Outputs:
-    self._log.append(inputs)
-    if inputs.options.get("voice") == "nobody":
+  def audio_transcriptions(self, request):
+    self._log.append(request)
+    yield {"text": " hel"}
+    yield {"text": "lo"}
+
+  def audio_speech(self, request):
+    self._log.append(request)
+    if request.get("voice") == "nobody":
       raise ValueError("no voice 'nobody'")
-    return {
-        runners.TRANSCRIPTION: runners.Outputs(text="hello"),
-        runners.SPEECH: runners.Outputs(audio=b"RIFF"),
-        runners.IMAGE: runners.Outputs(image=b"PNG"),
-    }[self._task]
+    if request["input"] != "silence":
+      yield {"audio": b"\1\0", "sample_rate": 8000}
+
+  def images_generations(self, request):
+    self._log.append(request)
+    yield {"image": b"PNG"}
 
   def close(self) -> None:
     self._log.append("closed")
 
 
-def _runner(task: str | None, log: list[object], model: str = "org/m"):
-  class Fake(runners.Runner):
+def _runner(api: str | None, log: list[object], version: int = 1):
+  class Fake(runners.EngineRunner):
+    api_version = version
 
-    def match(self, name: str) -> str | None:
-      return task if name == model else None
+    def match(self, model: str) -> runners.ModelInfo | None:
+      if api is None or model != "org/m":
+        return None
+      return runners.ModelInfo(
+          apis={api: ["language", "seed", "voice"]}, settings=["weights"]
+      )
 
-    def load(self, model: str, accelerator: str | None = None):
-      log.append((model, accelerator))
-      return _Model(task, log)
+    def load(self, model: str, settings: runners.Settings) -> runners.Engine:
+      log.append((model, settings))
+      return _Engine(log)
 
   return Fake
 
@@ -96,8 +106,8 @@ class RunnersTest(absltest.TestCase):
     return result.output
 
   def test_the_first_by_name_wins(self):
-    self._install("b", _runner("speech", self.log))
-    self._install("a", _runner("image", self.log))
+    self._install("b", _runner("audio_speech", self.log))
+    self._install("a", _runner("images_generations", self.log))
     self.assertEqual(runners.find("org/m").name, "a")
     self.assertIsNone(runners.find("org/other"))
 
@@ -105,33 +115,50 @@ class RunnersTest(absltest.TestCase):
     self._install("a", ImportError("no torch"))
     self._install("b", dict)
     self._install("c", _runner("dance", self.log))
-    self._install("d", _runner("speech", self.log))
+    self._install("d", _runner("audio_speech", self.log))
     with contextlib.redirect_stderr(io.StringIO()) as err:
       self.assertEqual(runners.find("org/m").name, "d")
-    for text in ("no torch", "'b'", "unknown task 'dance'"):
+    for text in ("no torch", "'b'", "no known API among ['dance']"):
       self.assertIn(text, err.getvalue())
+
+  def test_a_runner_for_another_version_is_left_out(self):
+    self._install("a", _runner("audio_speech", self.log, version=2))
+    self._install("b", _runner("audio_speech", self.log))
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+      self.assertEqual(runners.find("org/m").name, "b")
+    self.assertIn("made for version 2", err.getvalue())
+
+  def test_apis_of_a_later_version_are_left_out(self):
+    runner = _runner("audio_speech", self.log)
+    info = runners.ModelInfo(apis={"videos": (), "audio_speech": ()})
+    with mock.patch.object(runner, "match", return_value=info):
+      self._install("a", runner)
+      self.assertEqual(list(runners.find("org/m").info.apis), ["audio_speech"])
 
   def test_an_installed_runner_comes_before_a_builtin_one(self):
     with (
         mock.patch.dict(runners._BUILTIN, mine="m:C"),  # pylint: disable=protected-access
         mock.patch.object(
-            runners, "_builtin", return_value=_runner("image", self.log)
+            runners,
+            "_builtin",
+            return_value=_runner("images_generations", self.log),
         ),
     ):
       self.assertEqual(runners.find("org/m").name, "mine")
-      self._install("z", _runner("speech", self.log))
+      self._install("z", _runner("audio_speech", self.log))
       self.assertEqual(runners.find("org/m").name, "z")
 
   def test_transcription(self):
-    self._install("a", _runner("transcription", self.log))
+    self._install("a", _runner("audio_transcriptions", self.log))
     pathlib.Path("a.wav").write_bytes(b"sound")
     args = ("--input=a.wav", "--gpu", "--model-params=language=en")
-    self.assertEndsWith(self._run(*args), "hello\n")
+    output = self._run(*args, "--model-params=weights=int8")
+    self.assertEndsWith(output, "hello\n")
     self.assertEqual(
         self.log,
         [
-            ("org/m", "gpu"),
-            runners.Inputs(audio=b"sound", options={"language": "en"}),
+            ("org/m", runners.Settings("gpu", options={"weights": "int8"})),
+            {"file": b"sound", "language": "en"},
             "closed",
         ],
     )
@@ -139,19 +166,29 @@ class RunnersTest(absltest.TestCase):
     self.assertEqual(pathlib.Path("a.txt").read_text(), "hello\n")
 
   def test_speech_and_images_are_written_to_new_files(self):
-    for task, name in (("speech", "speech.wav"), ("image", "image.png")):
-      with self.subTest(task):
+    for api, name in (
+        ("audio_speech", "speech.wav"),
+        ("images_generations", "image.png"),
+    ):
+      with self.subTest(api):
         self.points.clear()
-        self._install("a", _runner(task, self.log))
+        self._install("a", _runner(api, self.log))
         self.assertIn(f"Wrote {name}", self._run("--prompt=Hi"))
         second = name.replace(".", "-2.")
         self.assertIn(f"Wrote {second}", self._run("--prompt=Hi"))
         self._run("--prompt=Hi", "--output=x", "--model-params=seed=3")
         self.assertNotEmpty(pathlib.Path("x").read_bytes())
-        self.assertEqual(self.log[-2].options, {"seed": 3})
+        self.assertEqual(self.log[-2]["seed"], 3)
+
+  def test_options_cannot_replace_the_input(self):
+    self._install("a", _runner("audio_transcriptions", self.log))
+    pathlib.Path("a.wav").touch()
+    args = ("--input=a.wav", "--model-params=file=1")
+    self.assertIn("cannot set file", self._run(*args, code=2))
+    self.assertEmpty(self.log)
 
   def test_wrong_requests(self):
-    self._install("a", _runner("speech", self.log))
+    self._install("a", _runner("audio_speech", self.log))
     for args, code, message in (
         ((), 2, "Give it a text"),
         (("--input=a.wav",), 2, "Give it a text"),
@@ -161,6 +198,7 @@ class RunnersTest(absltest.TestCase):
         (("--prompt=Hi", "--output="), 2, "--output is empty"),
         (("--prompt=Hi", "--model-params=seed"), 2, "like name=value"),
         (("--prompt=Hi", "--model-params==1"), 2, "like name=value"),
+        (("--prompt=Hi", "--model-params=x=1"), 1, "It knows: language, seed"),
     ):
       with self.subTest(args):
         self.assertIn(message, self._run(*args, code=code))
@@ -169,19 +207,17 @@ class RunnersTest(absltest.TestCase):
     self.assertIn("no voice 'nobody'", output)
     self.assertEqual(self.log[-1], "closed")
     self.points.clear()
-    self._install("a", _runner("transcription", self.log))
+    self._install("a", _runner("audio_transcriptions", self.log))
     self.assertIn("--input speech.wav", self._run(code=2))
     self.assertIn("Cannot read", self._run("--input=no.wav", code=1))
 
   def test_an_answer_that_is_missing(self):
-    self._install("a", _runner("speech", self.log))
-    with mock.patch.object(_Model, "run", return_value=runners.Outputs()):
-      output = self._run("--prompt=Hi", code=1)
-    self.assertIn("'a' gave no answer", output)
+    self._install("a", _runner("audio_speech", self.log))
+    self.assertIn("gave no audio", self._run("--prompt=silence", code=1))
     self.assertFalse(pathlib.Path("speech.wav").exists())
 
   def test_a_model_in_the_cache_with_tflite_files(self):
-    self._install("a", _runner("speech", self.log))
+    self._install("a", _runner("audio_speech", self.log))
     with mock.patch.object(
         core_models,
         "resolve_model_reference",
@@ -191,7 +227,7 @@ class RunnersTest(absltest.TestCase):
 
   def test_only_the_answer_is_printed_for_a_model_in_the_cache(self):
     (self.dir / "a.wav").write_bytes(b"sound")
-    self._install("a", _runner("transcription", self.log))
+    self._install("a", _runner("audio_transcriptions", self.log))
     with mock.patch.object(
         core_models,
         "resolve_model_reference",
@@ -201,7 +237,7 @@ class RunnersTest(absltest.TestCase):
 
   def test_warnings_are_shown(self):
     self._install("a", ImportError("no torch"))
-    self._install("b", _runner("speech", self.log))
+    self._install("b", _runner("audio_speech", self.log))
     calls = mock.Mock()
     with (
         mock.patch.object(utils, "enable_quiet_mode", calls.quiet),

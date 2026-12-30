@@ -23,10 +23,9 @@ to be replaced.
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 import dataclasses
 import datetime
-import io
 import json
 import os
 import pathlib
@@ -37,7 +36,6 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
-import wave
 
 import click
 from litert_cli import runners
@@ -53,18 +51,18 @@ _MARK = "@@ "  # Lines of the program that are answers.
 class _Model:
   """A model that the program knows, and where its file is."""
 
-  task: str
+  api: str
   program_name: str
   repo: str
   revision: str
   file: str
-  options: tuple[str, ...]  # What a request may set.
+  fields: tuple[str, ...]  # What a request may set.
   gpu_flags: tuple[str, ...] = ()
 
 
 _MODELS = (
     _Model(
-        runners.TRANSCRIPTION,
+        runners.AUDIO_TRANSCRIPTIONS,
         "whisper-tiny",
         "litert-community/whisper-tiny",
         "9d0bc311c487b282cd37dc846a0a75624e0bcd74",
@@ -72,7 +70,7 @@ _MODELS = (
         ("language",),
     ),
     _Model(
-        runners.SPEECH,
+        runners.AUDIO_SPEECH,
         "kokoro",
         "litert-community/Kokoro-82M",
         "8129e71b215716f408fc459ffc4b39cb98c9b8e0",
@@ -80,12 +78,12 @@ _MODELS = (
         ("voice", "language"),
     ),
     _Model(
-        runners.IMAGE,
+        runners.IMAGES_GENERATIONS,
         "bonsai-flux2",
         "litert-community/Bonsai-Image-ternary-4B",
         "06b2190f95c434cfcfb675d5aa2b651301015dbe",
         "bonsai-flux2-4b.litertlm",
-        ("width", "height", "steps", "seed"),
+        ("size", "steps", "seed"),
         # In half precision the picture is black.
         ("--gpu_precision=fp32",),
     ),
@@ -162,18 +160,35 @@ def _download(model: _Model) -> pathlib.Path:
   return path
 
 
-def _wav(pcm: bytes, rate: int) -> bytes:
-  """Returns a WAV file of 16-bit mono samples."""
-  out = io.BytesIO()
-  with wave.open(out, "wb") as f:
-    f.setnchannels(1)
-    f.setsampwidth(2)
-    f.setframerate(rate)
-    f.writeframes(pcm)
-  return out.getvalue()
+def _names(request: Mapping[str, Any], *names: str) -> dict[str, str]:
+  """Returns the fields that are there, which must be text."""
+  found = {k: request[k] for k in names if request.get(k) not in (None, "")}
+  for name, value in found.items():
+    if not isinstance(value, str):
+      raise ValueError(f"{name} must be text.")
+  return found
 
 
-class _Program(runners.Model):
+def _numbers(request: Mapping[str, Any]) -> dict[str, int]:
+  """Returns the numbers for a picture."""
+  found = {}
+  for name, low, high in (("steps", 1, 1000), ("seed", 0, 2**31 - 1)):
+    value = request.get(name)
+    if value is None:
+      continue
+    if type(value) is not int or not low <= value <= high:
+      raise ValueError(f"{name} must be a number from {low} to {high}.")
+    found[name] = value
+  size = request.get("size")
+  if size:
+    match = re.fullmatch("([1-9][0-9]{0,4})x([1-9][0-9]{0,4})", str(size))
+    if not match:
+      raise ValueError(f"size must be like 512x512, not {size!r}.")
+    found.update(width=int(match[1]), height=int(match[2]))
+  return found
+
+
+class _Program(runners.Engine):
   """The program with one model loaded."""
 
   def __init__(self, model: _Model, path: pathlib.Path, accelerator: str):
@@ -245,50 +260,52 @@ class _Program(runners.Model):
     found = {"voice": voice, "language": language}
     return {k: v for k, v in found.items() if v is not None}
 
-  def _request(self, inputs: runners.Inputs) -> dict[str, Any]:
-    """Returns the request for the program."""
-    unknown = sorted(set(inputs.options) - set(self._model.options))
-    if unknown:
-      raise ValueError(
-          f"{self._model.repo} has no option {', '.join(unknown)}. It has:"
-          f" {', '.join(self._model.options)}."
-      )
-    request = {"id": 1, **inputs.options}
-    if inputs.audio is not None:
-      request["audio_file"] = base64.b64encode(inputs.audio).decode("ascii")
-    if inputs.text is not None:
-      request["text"] = inputs.text
-    if self._model.task == runners.SPEECH:
-      request |= {"generate_audio": True, **self._voice(inputs.options)}
-    return request
-
-  def run(self, inputs: runners.Inputs) -> runners.Outputs:
-    request = json.dumps(self._request(inputs))
+  def _ask(self, request: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    """Yields the answers to one request."""
     try:
-      self._process.stdin.write(request + "\n")
+      self._process.stdin.write(json.dumps({"id": 1, **request}) + "\n")
       self._process.stdin.flush()
     except OSError:
       pass  # `_answer` says why the program ended.
-    text, pcm, rate, image = "", b"", 0, None
-    while True:
-      answer = self._answer()
-      if "error" in answer:
-        raise ValueError(str(answer["error"]))
-      text += answer.get("text", "")
+    answer = {}
+    try:
+      while "finish" not in (answer := self._answer()):
+        if "error" in answer:
+          raise ValueError(str(answer["error"]))
+        yield answer
+    except GeneratorExit:
+      # The program cannot stop early. What is left is not for the next request.
+      while not {"finish", "error"} & set(answer):
+        answer = self._answer()
+      raise
+
+  def audio_transcriptions(
+      self, request: Mapping[str, Any]
+  ) -> Iterator[dict[str, Any]]:
+    sound = base64.b64encode(request["file"]).decode("ascii")
+    names = _names(request, "language")
+    for answer in self._ask({"audio_file": sound, **names}):
+      yield {"text": answer.get("text", "")}
+
+  def audio_speech(
+      self, request: Mapping[str, Any]
+  ) -> Iterator[dict[str, Any]]:
+    voice = self._voice(_names(request, "voice", "language"))
+    for answer in self._ask(
+        {"text": request["input"], "generate_audio": True, **voice}
+    ):
       if "audio" in answer:
-        pcm += base64.b64decode(answer["audio"])
-        rate = answer["sample_rate"]
+        yield {
+            "audio": base64.b64decode(answer["audio"]),
+            "sample_rate": answer["sample_rate"],
+        }
+
+  def images_generations(
+      self, request: Mapping[str, Any]
+  ) -> Iterator[dict[str, Any]]:
+    for answer in self._ask({"text": request["prompt"], **_numbers(request)}):
       if "image" in answer:
-        image = base64.b64decode(answer["image"])
-      if "finish" in answer:
-        break
-    if self._model.task == runners.TRANSCRIPTION:
-      return runners.Outputs(text=text.strip())
-    if self._model.task == runners.SPEECH and pcm:
-      return runners.Outputs(audio=_wav(pcm, rate))
-    if self._model.task == runners.IMAGE and image:
-      return runners.Outputs(image=image)
-    raise runners.Error(f"{self._model.repo} gave no answer.")
+        yield {"image": base64.b64decode(answer["image"])}
 
   def close(self) -> None:
     try:
@@ -301,8 +318,10 @@ class _Program(runners.Model):
     self._log.close()
 
 
-class OmniRunner(runners.Runner):
+class OmniRunner(runners.EngineRunner):
   """Runs the models of LiteRT Omni."""
+
+  api_version = 1
 
   def _find(self, model: str) -> tuple[_Model, pathlib.Path | None] | None:
     """Returns the model for a repo id or a file, and the file if given."""
@@ -314,12 +333,15 @@ class OmniRunner(runners.Runner):
         return known, path
     return None
 
-  def match(self, model: str) -> str | None:
+  def match(self, model: str) -> runners.ModelInfo | None:
     found = self._find(model)
-    return found[0].task if found else None
+    if not found:
+      return None
+    return runners.ModelInfo(apis={found[0].api: found[0].fields})
 
-  def load(self, model: str, accelerator: str | None = None) -> runners.Model:
+  def load(self, model: str, settings: runners.Settings) -> runners.Engine:
     known, path = self._find(model)
+    accelerator = settings.accelerator
     if accelerator is None:
       # Several times faster than the CPU for speech and pictures.
       is_mac = sys.platform == "darwin" and platform.machine() == "arm64"

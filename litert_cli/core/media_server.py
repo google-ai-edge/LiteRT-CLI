@@ -28,7 +28,7 @@ GET /v1/models lists the models of both.
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 import email.message
 import http.client
 import http.server
@@ -41,12 +41,13 @@ from typing import Any
 import urllib.parse
 
 from litert_cli import runners
+from litert_cli.core import pieces
 from litert_cli.core import runner_process
 
 _ROUTES = {
-    "/v1/audio/transcriptions": runners.TRANSCRIPTION,
-    "/v1/audio/speech": runners.SPEECH,
-    "/v1/images/generations": runners.IMAGE,
+    "/v1/audio/transcriptions": runners.AUDIO_TRANSCRIPTIONS,
+    "/v1/audio/speech": runners.AUDIO_SPEECH,
+    "/v1/images/generations": runners.IMAGES_GENERATIONS,
 }
 _MAX_BODY = 200 * 1024 * 1024
 _MAX_IMAGES = 4
@@ -75,41 +76,13 @@ def _parse_form(content_type: str, body: bytes) -> dict[str, bytes]:
   return fields
 
 
-def _only(fields: Mapping[str, Any], name: str, *allowed: Any) -> Any:
-  """Returns a field that is missing or has one of the allowed values."""
-  value = fields.get(name)
+def _take(request: dict[str, Any], name: str, *allowed: Any) -> Any:
+  """Takes a field out that is missing or has one of the allowed values."""
+  value = request.pop(name, None)
   if value is not None and (value not in allowed or isinstance(value, bool)):
     raise ValueError(
         f"{name} can only be {' or '.join(map(str, allowed))}, not {value!r}."
     )
-  return value
-
-
-def _text(fields: Mapping[str, Any], name: str) -> str:
-  value = fields.get(name)
-  if not isinstance(value, str) or not value.strip():
-    raise ValueError(f"{name} is missing.")
-  return value
-
-
-def _names(fields: Mapping[str, Any], *names: str) -> dict[str, str]:
-  """Returns the fields that are there, which must be text."""
-  found = {k: fields[k] for k in names if fields.get(k) not in (None, "")}
-  for name, value in found.items():
-    if not isinstance(value, str):
-      raise ValueError(f"{name} must be text.")
-  return found
-
-
-def _number(
-    fields: Mapping[str, Any], name: str, low: int, high: int
-) -> int | None:
-  """Returns a whole number, or None if it is missing."""
-  value = fields.get(name)
-  if value is None:
-    return None
-  if type(value) is not int or not low <= value <= high:
-    raise ValueError(f"{name} must be a number from {low} to {high}.")
   return value
 
 
@@ -213,78 +186,83 @@ class _Handler(http.server.BaseHTTPRequestHandler):
   def _answer(self, path: str, body: bytes) -> None:
     """Answers a request for a speech or image model."""
     kind = self.headers.get("Content-Type") or ""
+    api = _ROUTES[path]
     try:
-      if _ROUTES[path] == runners.TRANSCRIPTION:
+      if api == runners.AUDIO_TRANSCRIPTIONS:
         form = _parse_form(kind, body)
-        audio = form.pop("file", None)
-        fields = {k: v.decode("utf-8") for k, v in form.items()}
+        sound = form.pop("file", None)
+        request = {k: v.decode("utf-8") for k, v in form.items()}
+        request["file"] = sound
       else:
         if self.headers.get_content_type() != "application/json":
           raise ValueError("Send JSON with Content-Type: application/json.")
-        fields, audio = json.loads(body), None
-        if not isinstance(fields, dict):
+        request = json.loads(body)
+        if not isinstance(request, dict):
           raise ValueError("The body is not a JSON object.")
-      model = self.server.media.get(_text(fields, "model"))
-      if model is None or model.task != _ROUTES[path]:
-        self._fail(
-            404, f"No model {fields['model']!r} on this server for {path}."
-        )
+      name = request.pop("model", None)
+      if not name:
+        raise ValueError("model is missing.")
+      model = self.server.media.get(name) if isinstance(name, str) else None
+      if model is None or api not in model.info.apis:
+        self._fail(404, f"No model {name!r} on this server for {path}.")
         return
-      if model.task == runners.TRANSCRIPTION:
-        self._transcribe(model, fields, audio)
-      elif model.task == runners.SPEECH:
-        self._speak(model, fields)
+      request.pop("user", None)  # Who asks makes no difference.
+      request = {k: v for k, v in request.items() if v is not None}
+      needed = request.get(runners.APIS[api])
+      if not needed or isinstance(needed, str) and not needed.strip():
+        raise ValueError(f"{runners.APIS[api]} is missing.")
+      if api != runners.AUDIO_TRANSCRIPTIONS and not isinstance(needed, str):
+        raise ValueError(f"{runners.APIS[api]} must be text.")
+      if api == runners.AUDIO_TRANSCRIPTIONS:
+        self._transcribe(model, request)
+      elif api == runners.AUDIO_SPEECH:
+        self._speak(model, request)
       else:
-        self._draw(model, fields)
+        self._draw(model, request)
     except ValueError as e:  # Also wrong JSON and text that is not UTF-8.
       self._fail(400, str(e))
     except runners.Error as e:
       self._fail(500, str(e))
 
-  def _transcribe(
-      self, model: Media, fields: Mapping[str, str], audio: bytes | None
-  ) -> None:
-    if not audio:
-      raise ValueError("file is missing.")
-    form = _only(fields, "response_format", "json", "text")
-    _only(fields, "stream", "false")
-    options = _names(fields, "language")
-    text = model.process.run(runners.Inputs(audio=audio, options=options)).text
+  def _transcribe(self, model: Media, request: dict[str, Any]) -> None:
+    form = _take(request, "response_format", "json", "text")
+    _take(request, "stream", "false")
+    text = pieces.text(model.ask(runners.AUDIO_TRANSCRIPTIONS, request))
     if form == "text":
       self._send(200, "text/plain; charset=utf-8", f"{text}\n".encode())
     else:
       self._send_json({"text": text})
 
-  def _speak(self, model: Media, fields: Mapping[str, Any]) -> None:
-    _only(fields, "response_format", "wav")
-    _only(fields, "speed", 1)
-    _only(fields, "stream_format", "audio")
-    options = _names(fields, "voice", "language")
-    inputs = runners.Inputs(text=_text(fields, "input"), options=options)
-    self._send(200, "audio/wav", model.process.run(inputs).audio)
+  def _speak(self, model: Media, request: dict[str, Any]) -> None:
+    _take(request, "response_format", "wav")
+    _take(request, "stream_format", "audio")
+    known = model.info.apis[runners.AUDIO_SPEECH]
+    if "speed" not in known:
+      _take(request, "speed", 1)
+    if "voice" not in known:  # OpenAI needs it, also if there is only one.
+      request.pop("voice", None)
+    answer = model.ask(runners.AUDIO_SPEECH, request)
+    self._send(200, "audio/wav", pieces.wav(answer))
 
-  def _draw(self, model: Media, fields: Mapping[str, Any]) -> None:
+  def _draw(self, model: Media, request: dict[str, Any]) -> None:
     """Answers with one or more pictures."""
-    _only(fields, "response_format", "b64_json")
-    _only(fields, "output_format", "png")
-    count = _number(fields, "n", 1, _MAX_IMAGES) or 1
-    options = {
-        "seed": _number(fields, "seed", 0, 2**31 - 1 - _MAX_IMAGES),
-        "steps": _number(fields, "steps", 1, 1000),
+    _take(request, "response_format", "b64_json")
+    _take(request, "output_format", "png")
+    count = request.pop("n", 1)
+    if type(count) is not int or not 1 <= count <= _MAX_IMAGES:
+      raise ValueError(f"n must be a number from 1 to {_MAX_IMAGES}.")
+    request = {
+        k: v for k, v in request.items() if v != "auto" or k == "prompt"
     }
-    options = {k: v for k, v in options.items() if v is not None}
-    size = fields.get("size")
-    if size and size != "auto":
-      match = re.fullmatch("([1-9][0-9]{0,4})x([1-9][0-9]{0,4})", str(size))
-      if not match:
-        raise ValueError(f"size must be like 512x512, not {size!r}.")
-      options.update(width=int(match[1]), height=int(match[2]))
+    seed = request.get("seed", 0)
+    if type(seed) is not int:
+      raise ValueError("seed must be a whole number.")
     images = []
     for i in range(count):
-      if i:
-        options = {**options, "seed": options.get("seed", 0) + 1}
-      inputs = runners.Inputs(text=_text(fields, "prompt"), options=options)
-      image = model.process.run(inputs).image
+      if i and "seed" in model.info.apis[runners.IMAGES_GENERATIONS]:
+        # Without another seed, the pictures would be the same.
+        request = {**request, "seed": (seed + i) % 2**31}
+      image = pieces.png(model.ask(runners.IMAGES_GENERATIONS, request))
       images.append({"b64_json": base64.b64encode(image).decode("ascii")})
     self._send_json({"created": int(time.time()), "data": images})
 
@@ -347,9 +325,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 class Media:
   """A speech or image model of the server."""
 
-  def __init__(self, task: str, process: runner_process.Process):
-    self.task = task
-    self.process = process
+  def __init__(self, info: runners.ModelInfo, process: runner_process.Process):
+    self.info = info
+    self._process = process
+
+  def ask(
+      self, api: str, request: Mapping[str, Any]
+  ) -> Iterator[Mapping[str, Any]]:
+    """Returns the pieces of an answer, after checking the request."""
+    runners.check(self.info, api, request)
+    return self._process.ask(api, request)
 
 
 class Server(http.server.ThreadingHTTPServer):
