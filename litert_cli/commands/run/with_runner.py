@@ -47,6 +47,7 @@ _USE = {
     ),
     runners.AUDIO_SPEECH: 'speaks. Give it a text: --prompt "..."',
     runners.IMAGES_GENERATIONS: 'draws. Give it a text: --prompt "..."',
+    runners.EMBEDDINGS: "embeds text. Serve it with: litert serve <model>",
 }
 
 
@@ -91,7 +92,7 @@ def _request(
     for api in info.apis:
       if api == runners.CHAT_COMPLETIONS:
         return api, {"messages": [{"role": "user", "content": prompt}]}
-      if api != runners.AUDIO_TRANSCRIPTIONS:
+      if api not in (runners.AUDIO_TRANSCRIPTIONS, runners.EMBEDDINGS):
         return api, {runners.APIS[api]: prompt}
   elif prompt is None and not files and sys.stdin.isatty():
     if runners.CHAT_COMPLETIONS in info.apis:
@@ -181,6 +182,10 @@ def run(
     raise click.ClickException(
         f"{model} has a server of its own: litert serve {model}"
     )
+  if set(match.info.apis) == {runners.EMBEDDINGS}:
+    raise click.ClickException(
+        f"{model} is an embedding model: litert serve {model}"
+    )
   wrong = sorted(set(parameters) - _PARAMETERS)
   if wrong:
     raise click.UsageError(f"{', '.join(wrong)}: not for this model.")
@@ -230,10 +235,15 @@ def run(
         sound = pieces.wav(answer)
         path = path or _free_path("speech.wav")
         path.write_bytes(sound)
-      else:
+      elif api == runners.IMAGES_GENERATIONS:
         picture = pieces.png(answer)
         path = path or _free_path("image.png")
         path.write_bytes(picture)
+      else:
+        raise click.ClickException(
+            f"{model} does not support `litert run` ({api}): litert serve"
+            f" {model}"
+        )
     finally:
       engine.close()
   except (ValueError, runners.Error) as e:

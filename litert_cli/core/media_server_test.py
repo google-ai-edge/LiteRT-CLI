@@ -127,6 +127,7 @@ class MediaServerTest(absltest.TestCase):
             ("one-voice", {runners.AUDIO_SPEECH: []}),
             ("brush", {runners.IMAGES_GENERATIONS: ["seed", "size"]}),
             ("mind", {runners.CHAT_COMPLETIONS: ["max_completion_tokens"]}),
+            ("vec", {runners.EMBEDDINGS: ["dimensions"]}),
         )
     }
     server = media_server.Server("127.0.0.1", 0, media, chat_port, servers)
@@ -140,6 +141,13 @@ class MediaServerTest(absltest.TestCase):
     try:
       if api == runners.CHAT_COMPLETIONS:
         yield from self._talk()
+        return
+      if api == runners.EMBEDDINGS:
+        for i, text in enumerate(request["input"]):
+          piece = {"embedding": [float(i), float(len(text))]}
+          if i == len(request["input"]) - 1:
+            piece["usage"] = {"prompt_tokens": len(request["input"]) * 2}
+          yield piece
         return
       yield {"text": " hel", "audio": b"\1\0", "sample_rate": self.rate}
       if self.late_failure:
@@ -187,6 +195,65 @@ class MediaServerTest(absltest.TestCase):
     )
     body = "".join(parts).encode() + head.encode() + audio + b"\r\n--XyZ--\r\n"
     return body, {"Content-Type": "multipart/form-data; boundary=XyZ"}
+
+  def test_health(self):
+    status, body = self._ask("/health", method="GET")
+    self.assertEqual((status, json.loads(body)), (200, {"status": "ok"}))
+    status, body = self._ask("/health", method="HEAD")
+    self.assertEqual((status, body), (200, b""))
+
+  def test_embeddings(self):
+    status, body = self._ask("/v1/embeddings", {"model": "vec", "input": "hi"})
+    self.assertEqual(status, 200)
+    data = json.loads(body)
+    self.assertEqual(data["object"], "list")
+    self.assertEqual(data["model"], "vec")
+    self.assertEqual(
+        data["data"],
+        [{"object": "embedding", "index": 0, "embedding": [0.0, 2.0]}],
+    )
+    self.assertEqual(data["usage"], {"prompt_tokens": 2, "total_tokens": 2})
+
+    # Batch + base64 (default of the official OpenAI Python SDK).
+    status, body = self._ask(
+        "/v1/embeddings",
+        {
+            "model": "vec",
+            "input": ["a", "bc"],
+            "encoding_format": "base64",
+            "dimensions": 2,
+        },
+    )
+    self.assertEqual(status, 200)
+    items = json.loads(body)["data"]
+    self.assertLen(items, 2)
+    self.assertEqual(
+        struct.unpack("<2f", base64.b64decode(items[1]["embedding"])),
+        (1.0, 2.0),
+    )
+
+    for bad in (
+        {"model": "vec", "input": [123]},
+        {"model": "vec", "input": [""]},
+        {"model": "vec", "input": ["   "]},
+        {"model": "vec", "input": "hi", "encoding_format": "int8"},
+        {"model": "vec", "input": "hi", "dimensions": 0},
+        {"model": "vec", "input": "hi", "dimensions": True},
+    ):
+      with self.subTest(bad):
+        self.assertEqual(self._ask("/v1/embeddings", bad)[0], 400)
+
+    # Runner ignoring requested `dimensions` yields 500 instead of mismatched 200.
+    status, body = self._ask(
+        "/v1/embeddings", {"model": "vec", "input": "hi", "dimensions": 3}
+    )
+    self.assertEqual(status, 500)
+    self.assertIn(b"Expected embedding of length 3", body)
+
+    # Unknown model falls through to the chat server when configured.
+    self.assertEqual(
+        self._ask("/v1/embeddings", {"model": "other", "input": "hi"})[0], 418
+    )
 
   def test_chat(self):
     status, body = self._chat(max_tokens=5)
@@ -404,8 +471,14 @@ class MediaServerTest(absltest.TestCase):
 
   def test_models_of_both_are_listed(self):
     for server, expected in (
-        (self.server, ["chat", "ear", "voice", "one-voice", "brush", "mind"]),
-        (self._serve(None), ["ear", "voice", "one-voice", "brush", "mind"]),
+        (
+            self.server,
+            ["chat", "ear", "voice", "one-voice", "brush", "mind", "vec"],
+        ),
+        (
+            self._serve(None),
+            ["ear", "voice", "one-voice", "brush", "mind", "vec"],
+        ),
     ):
       _, body = self._ask("/v1/models", method="GET", server=server)
       self.assertEqual([m["id"] for m in json.loads(body)["data"]], expected)

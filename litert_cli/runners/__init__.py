@@ -72,12 +72,14 @@ CHAT_COMPLETIONS = "chat_completions"
 AUDIO_TRANSCRIPTIONS = "audio_transcriptions"
 AUDIO_SPEECH = "audio_speech"
 IMAGES_GENERATIONS = "images_generations"
+EMBEDDINGS = "embeddings"
 # What LiteRT CLI has, each with the field that a request always has.
 APIS = {
     CHAT_COMPLETIONS: "messages",
     AUDIO_TRANSCRIPTIONS: "file",
     AUDIO_SPEECH: "input",
     IMAGES_GENERATIONS: "prompt",
+    EMBEDDINGS: "input",
 }
 
 # The fields of a piece of an answer. Each piece has at least one of them.
@@ -92,6 +94,7 @@ _PIECES = {
     AUDIO_TRANSCRIPTIONS: ("text",),
     AUDIO_SPEECH: ("audio",),
     IMAGES_GENERATIONS: ("image",),
+    EMBEDDINGS: ("embedding",),
 }
 
 # Runners of LiteRT CLI itself, as "module:class" by name.
@@ -206,6 +209,16 @@ class Engine:
   def images_generations(
       self, request: Mapping[str, Any]
   ) -> Iterator[Mapping[str, Any]]:
+    raise NotImplementedError
+
+  def embeddings(
+      self, request: Mapping[str, Any]
+  ) -> Iterator[Mapping[str, Any]]:
+    """Yields one `{"embedding": [float, ...]}` piece per item in `input`.
+
+    `input` is always a non-empty list of strings. The last piece may include
+    `usage: {"prompt_tokens": int}`.
+    """
     raise NotImplementedError
 
   def close(self) -> None:

@@ -23,8 +23,9 @@ routes of the OpenAI API, if they are for a model of an `EngineRunner`:
 - POST /v1/audio/transcriptions
 - POST /v1/audio/speech
 - POST /v1/images/generations
+- POST /v1/embeddings
 
-GET /v1/models lists the models of all.
+GET /v1/models lists the models of all. GET /health checks liveness.
 """
 
 from __future__ import annotations
@@ -37,9 +38,11 @@ import http.client
 import http.server
 import ipaddress
 import json
+import math
 import re
 import selectors
 import socket
+import struct
 import threading
 import time
 from typing import Any
@@ -55,6 +58,7 @@ _ROUTES = {
     "/v1/audio/transcriptions": runners.AUDIO_TRANSCRIPTIONS,
     "/v1/audio/speech": runners.AUDIO_SPEECH,
     "/v1/images/generations": runners.IMAGES_GENERATIONS,
+    "/v1/embeddings": runners.EMBEDDINGS,
 }
 _MAX_BODY = 200 * 1024 * 1024
 _MAX_IMAGES = 4
@@ -197,6 +201,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._forward_chat(body)
       else:
         self._fail(405, "Use POST.")
+    elif path == "/health" and self.command in ("GET", "HEAD"):
+      self._send_json({"status": "ok"})
     elif path == "/v1/models" and self.command == "GET":
       self._list_models()
     elif self.server.chat_port:
@@ -321,6 +327,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         raise ValueError("model is missing.")
       model = self.server.media.get(name) if isinstance(name, str) else None
       if model is None or api not in model.info.apis:
+        if (
+            model is None
+            and api == runners.EMBEDDINGS
+            and self.server.chat_port
+        ):
+          self._forward_chat(body)
+          return
         self._fail(404, f"No model {name!r} on this server for {path}.")
         return
       request.pop("user", None)  # Who asks makes no difference.
@@ -328,18 +341,70 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       needed = request.get(runners.APIS[api])
       if not needed or isinstance(needed, str) and not needed.strip():
         raise ValueError(f"{runners.APIS[api]} is missing.")
-      if api != runners.AUDIO_TRANSCRIPTIONS and not isinstance(needed, str):
+      if api not in (
+          runners.AUDIO_TRANSCRIPTIONS,
+          runners.EMBEDDINGS,
+      ) and not isinstance(needed, str):
         raise ValueError(f"{runners.APIS[api]} must be text.")
       if api == runners.AUDIO_TRANSCRIPTIONS:
         self._transcribe(model, request)
       elif api == runners.AUDIO_SPEECH:
         self._speak(model, request)
+      elif api == runners.EMBEDDINGS:
+        self._embed(model, name, request)
       else:
         self._draw(model, request)
     except ValueError as e:  # Also wrong JSON and text that is not UTF-8.
       self._fail(400, str(e))
     except runners.Error as e:
       self._fail(500, str(e))
+
+  def _embed(self, model: Media, name: str, request: dict[str, Any]) -> None:
+    raw = request["input"]
+    if isinstance(raw, str):
+      texts = [raw]
+    elif isinstance(raw, list) and all(
+        isinstance(x, str) and x.strip() for x in raw
+    ):
+      texts = raw
+    else:
+      raise ValueError("input must be text or a list of non-empty texts.")
+    encoding = _take(request, "encoding_format", "float", "base64") or "float"
+    dims = request.get("dimensions")
+    if dims is not None and (
+        isinstance(dims, bool) or not isinstance(dims, int) or dims < 1
+    ):
+      raise ValueError("dimensions must be a positive integer.")
+    request["input"] = texts
+    vectors, tokens = pieces.embeddings(
+        self._ask(model, runners.EMBEDDINGS, request)
+    )
+    if len(vectors) != len(texts):
+      raise runners.Error(
+          f"Expected {len(texts)} embedding(s), got {len(vectors)}."
+      )
+    data = []
+    for index, vec in enumerate(vectors):
+      if dims is not None and len(vec) != dims:
+        raise runners.Error(
+            f"Expected embedding of length {dims}, got {len(vec)}."
+        )
+      if not all(math.isfinite(x) for x in vec):
+        raise runners.Error("Embedding contains non-finite values.")
+      value: Any = vec
+      if encoding == "base64":
+        try:
+          packed = struct.pack(f"<{len(vec)}f", *vec)
+        except OverflowError as e:
+          raise runners.Error("Embedding value overflows float32.") from e
+        value = base64.b64encode(packed).decode("ascii")
+      data.append({"object": "embedding", "index": index, "embedding": value})
+    self._send_json({
+        "object": "list",
+        "data": data,
+        "model": name,
+        "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+    })
 
   def _transcribe(self, model: Media, request: dict[str, Any]) -> None:
     form = _take(request, "response_format", "json", "text")

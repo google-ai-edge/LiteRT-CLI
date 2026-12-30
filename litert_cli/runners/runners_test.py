@@ -238,6 +238,13 @@ class RunnersTest(absltest.TestCase):
     self.assertEqual(runners.find("org/m").name, "a")
     self.assertIn("litert serve org/m", self._run("--prompt=Hi", code=1))
 
+  def test_embeddings_runner_directs_to_serve(self):
+    self._install("a", _runner(runners.EMBEDDINGS, self.log))
+    for args in ((), ("--prompt=Hi",)):
+      with self.subTest(args):
+        self.assertIn("litert serve org/m", self._run(*args, code=1))
+    self.assertEmpty(self.log)
+
   def test_an_installed_runner_comes_before_a_builtin_one(self):
     with (
         mock.patch.dict(runners._BUILTIN, mine="m:C"),  # pylint: disable=protected-access

@@ -53,3 +53,21 @@ def png(pieces: Iterable[Mapping[str, Any]]) -> bytes:
   if not images:
     raise runners.Error("The model gave no picture.")
   return images[-1]
+
+
+def embeddings(
+    pieces: Iterable[Mapping[str, Any]],
+) -> tuple[list[list[float]], int]:
+  """Returns the embedding vectors and total prompt tokens."""
+  vectors: list[list[float]] = []
+  prompt_tokens = 0
+  for piece in pieces:
+    vec = piece.get("embedding")
+    if vec is not None:
+      vectors.append([float(x) for x in vec])
+    usage = piece.get("usage")
+    if isinstance(usage, Mapping):
+      prompt_tokens += int(usage.get("prompt_tokens") or 0)
+  if not vectors:
+    raise runners.Error("The model gave no embedding.")
+  return vectors, prompt_tokens
