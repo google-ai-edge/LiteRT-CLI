@@ -66,6 +66,7 @@ _MAX_IMAGES = 4
 # `litert-lm serve` answers one request at a time and lets 5 wait. macOS refuses
 # more, so they wait here.
 _MAX_CHATS = 4
+_MAX_IDLE_PER_PORT = 8
 _PCM_RATE = 24000  # What clients of OpenAI expect without a file header.
 # Headers that belong to one connection only.
 _HOP_HEADERS = frozenset(
@@ -135,6 +136,61 @@ def _reads(connection: socket.socket) -> selectors.BaseSelector:
   selector = selectors.DefaultSelector()
   selector.register(connection, selectors.EVENT_READ)
   return selector
+
+
+class _ConnectionPool:
+  """Bounded per-port pool of idle loopback HTTP/1.1 connections."""
+
+  def __init__(self, max_idle_per_port: int = _MAX_IDLE_PER_PORT):
+    self._max = max_idle_per_port
+    self._lock = threading.Lock()
+    self._idle: dict[int, list[http.client.HTTPConnection]] = {}
+    self._closed = False
+
+  def acquire(self, port: int) -> tuple[http.client.HTTPConnection, bool]:
+    """Returns `(connection, reused)` for `127.0.0.1:port`."""
+    with self._lock:
+      bucket = self._idle.get(port)
+      while bucket:
+        conn = bucket.pop()
+        if conn.sock is None:
+          conn.close()
+          continue
+        try:
+          with _reads(conn.sock) as data:
+            # An idle HTTP/1.1 socket must not have EOF or unsolicited bytes.
+            if data.select(0):
+              conn.close()
+              continue
+        except (OSError, ValueError):
+          conn.close()
+          continue
+        return conn, True
+    return http.client.HTTPConnection("127.0.0.1", port), False
+
+  def release(self, port: int, conn: http.client.HTTPConnection) -> None:
+    """Returns a clean connection to the pool, or closes it."""
+    if conn.sock is None:
+      conn.close()
+      return
+    with self._lock:
+      if not self._closed:
+        bucket = self._idle.setdefault(port, [])
+        if len(bucket) < self._max:
+          bucket.append(conn)
+          return
+    conn.close()
+
+  def close(self) -> None:
+    """Closes every idle connection."""
+    with self._lock:
+      self._closed = True
+      buckets = list(self._idle.values())
+      self._idle.clear()
+    for bucket in buckets:
+      for conn in bucket:
+        with contextlib.suppress(OSError):
+          conn.close()
 
 
 class _ClientLeft(Exception):
@@ -399,17 +455,33 @@ class _Handler(http.server.BaseHTTPRequestHandler):
           return
         events = chat_api.events(fields, answer)
         event = next(events)  # A wrong request fails here.
-        self.close_connection = True  # This is where the answer ends.
+        chunked = self.request_version != "HTTP/1.0"  # Which has no chunks.
         self.send_response(200)
         self._send_cors()
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
+        if chunked:
+          self.send_header("Transfer-Encoding", "chunked")
+        else:
+          self.close_connection = True  # This is where the answer ends.
+          self.send_header("Connection", "close")
         self.end_headers()
-        while event is not None:
-          self.wfile.write(f"data: {event}\n\n".encode())
-          self.wfile.flush()
-          event = next(events, None)
+        try:
+          while event is not None:
+            payload = f"data: {event}\n\n".encode()
+            self.wfile.write(
+                b"%x\r\n%s\r\n" % (len(payload), payload)
+                if chunked
+                else payload
+            )
+            self.wfile.flush()
+            event = next(events, None)
+          if chunked:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except Exception:
+          self.close_connection = True
+          raise
 
   do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = do_HEAD = _handle
 
@@ -624,18 +696,36 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     """Returns the models of all servers, or None after sending 502."""
     models: list[dict[str, Any]] = []
     if self.server.chat_port:
-      connection = http.client.HTTPConnection(
-          "127.0.0.1", self.server.chat_port
-      )
-      try:
-        with self._chat_place():
-          connection.request("GET", "/v1/models")
-          models = json.loads(connection.getresponse().read())["data"]
-      except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
-        self._fail(502, f"The chat server does not answer: {e}")
-        return None
-      finally:
-        connection.close()
+      port = self.server.chat_port
+      with self._chat_place():
+        connection, reused = self.server.pool.acquire(port)
+        keep = False
+        try:
+          for _ in range(2):
+            try:
+              connection.request("GET", "/v1/models")
+              resp = connection.getresponse()
+              models = json.loads(resp.read())["data"]
+              keep = not resp.will_close
+              break
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                ConnectionError,
+            ):
+              if not reused:
+                raise
+              connection.close()
+              connection = http.client.HTTPConnection("127.0.0.1", port)
+              reused = False
+        except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
+          self._fail(502, f"The chat server does not answer: {e}")
+          return None
+        finally:
+          if keep:
+            self.server.pool.release(port, connection)
+          else:
+            connection.close()
     models += [
         {"id": name, "object": "model", "created": 0, "owned_by": "litert"}
         for name in (*self.server.media, *self.server.servers)
@@ -699,16 +789,30 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         for k, v in self.headers.items()
         if k.lower() not in _HOP_HEADERS and k.lower() != "content-length"
     }
-    connection = http.client.HTTPConnection("127.0.0.1", port)
+    connection, reused = self.server.pool.acquire(port)
+    keep = False
     try:
       try:
-        connection.request(self.command, self.path, body or None, headers)
-        # Before a whole answer nothing comes for a long time. If the client
-        # leaves then, closing the connection lets the server know.
-        with _reads(connection.sock) as data:
-          while not data.select(0.2):
-            self._check_client()
-        answer = connection.getresponse()
+        for _ in range(2):
+          try:
+            connection.request(self.command, self.path, body or None, headers)
+            # Before a whole answer nothing comes for a long time. If the client
+            # leaves then, closing the connection lets the server know.
+            with _reads(connection.sock) as data:
+              while not data.select(0.2):
+                self._check_client()
+            answer = connection.getresponse()
+            break
+          except (
+              http.client.RemoteDisconnected,
+              http.client.BadStatusLine,
+              ConnectionError,
+          ):
+            if not reused or self.command not in ("GET", "HEAD"):
+              raise
+            connection.close()
+            connection = http.client.HTTPConnection("127.0.0.1", port)
+            reused = False
       except (OSError, http.client.HTTPException) as e:
         self._fail(502, f"The chat server does not answer: {e}")
         return
@@ -729,10 +833,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
           self.wfile.flush()
         if answer.length:  # The chat server has ended in the middle.
           self.close_connection = True
+        else:
+          keep = not answer.will_close
+          if keep:
+            answer.close()
       except (OSError, http.client.HTTPException):
         self.close_connection = True  # One of the two is gone.
     finally:
-      connection.close()  # The chat server stops if the client has left.
+      if keep:
+        self.server.pool.release(port, connection)
+      else:
+        connection.close()  # The chat server stops if the client has left.
 
 
 class Media:
@@ -784,7 +895,12 @@ class Server(http.server.ThreadingHTTPServer):
     self.servers = servers or {}
     self.api_key = (api_key.strip() or None) if api_key else None
     self.is_local = _is_local(host)
+    self.pool = _ConnectionPool()
     super().__init__((host, port), _Handler)
+
+  def server_close(self) -> None:
+    self.pool.close()
+    super().server_close()
 
   def places_for(
       self, name: str, limit: int | None

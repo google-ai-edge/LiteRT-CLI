@@ -367,6 +367,89 @@ class MediaServerTest(absltest.TestCase):
         self._ask("/v1/embeddings", {"model": "other", "input": "hi"})[0], 418
     )
 
+  def test_chunked_sse_reuses_client_connection_and_pool_reuses_upstream(self):
+    # Two consecutive HTTP/1.1 streaming SSE turns keep the same TCP socket.
+    conn = http.client.HTTPConnection(
+        "127.0.0.1", self.server.server_port, timeout=20
+    )
+    self.addCleanup(conn.close)
+    payload = json.dumps(
+        {"model": "mind", "messages": [_HI], "stream": True}
+    ).encode()
+    headers = {"Content-Type": "application/json"}
+    conn.request("POST", "/v1/chat/completions", payload, headers)
+    r1 = conn.getresponse()
+    self.assertEqual(r1.getheader("Transfer-Encoding"), "chunked")
+    r1.read()
+    local_addr = conn.sock.getsockname()
+    conn.request("POST", "/v1/chat/completions", payload, headers)
+    r2 = conn.getresponse()
+    r2.read()
+    self.assertEqual(conn.sock.getsockname(), local_addr)
+
+    # HTTP/1.0 SSE falls back to raw body without chunked framing.
+    with socket.create_connection(self.server.server_address, timeout=20) as s:
+      s.sendall(
+          b"POST /v1/chat/completions HTTP/1.0\r\n"
+          b"Content-Type: application/json\r\n"
+          b"Content-Length: %d\r\n\r\n%s" % (len(payload), payload)
+      )
+      raw = b"".join(iter(lambda: s.recv(4096), b""))
+    self.assertNotIn(b"chunked", raw.lower())
+    self.assertIn(b"data: [DONE]", raw)
+
+    # Upstream keep-alive connections are reused across forwarded GETs.
+    client_ports: list[int] = []
+
+    class _KeepAlive(http.server.BaseHTTPRequestHandler):
+      protocol_version = "HTTP/1.1"
+
+      def do_GET(self):  # pylint: disable=invalid-name
+        client_ports.append(self.client_address[1])
+        body = json.dumps({"data": [{"id": "c"}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+      def log_message(self, *args):  # pylint: disable=arguments-differ
+        pass
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeepAlive)
+    self._start(upstream)
+    pooled = self._serve(upstream.server_port)
+    self.assertEqual(
+        self._ask("/v1/models", method="GET", server=pooled)[0], 200
+    )
+    self.assertEqual(
+        self._ask("/v1/models", method="GET", server=pooled)[0], 200
+    )
+    self.assertEqual(client_ports[0], client_ports[1])
+
+    # Pool discards idle sockets with unsolicited bytes and rejects releases
+    # after close().
+    pool = media_server._ConnectionPool()  # pylint: disable=protected-access
+    left, right = socket.socketpair()
+    self.addCleanup(left.close)
+    self.addCleanup(right.close)
+    dirty = http.client.HTTPConnection("127.0.0.1", 1)
+    dirty.sock = left
+    right.sendall(b"HTTP/1.1 408 Request Timeout\r\n\r\n")
+    pool.release(1, dirty)
+    _, reused = pool.acquire(1)
+    self.assertFalse(reused)
+    self.assertIsNone(dirty.sock)
+
+    pool.close()
+    a, b = socket.socketpair()
+    self.addCleanup(a.close)
+    self.addCleanup(b.close)
+    late = http.client.HTTPConnection("127.0.0.1", 1)
+    late.sock = a
+    pool.release(1, late)
+    self.assertIsNone(late.sock)
+
   def test_api_key_authentication(self):
     process = mock.Mock(ask=self._answer)
     media = {
