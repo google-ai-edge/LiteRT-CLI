@@ -26,12 +26,12 @@ from unittest import mock
 from absl.testing import absltest
 from click import testing
 from litert_cli import litert
+from litert_cli import runners
 from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
 from litert_cli.commands import serve
 from litert_cli.core import constants
 from litert_cli.core import deps
-from litert_cli.core import runners
 
 
 class ServeTest(absltest.TestCase):

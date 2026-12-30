@@ -23,14 +23,14 @@ import time
 from unittest import mock
 
 from absl.testing import absltest
+from litert_cli import runners
 from litert_cli.core import runner_process
-from litert_cli.core import runners
 
 # A package with a runner, as pip would install it.
 _MODULE = """
 import os
 import time
-from litert_cli.core import runners
+from litert_cli import runners
 
 class Model(runners.Model):
   def run(self, inputs):

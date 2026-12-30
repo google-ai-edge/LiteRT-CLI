@@ -26,9 +26,9 @@ import wave
 
 from absl.testing import absltest
 import huggingface_hub
+from litert_cli import runners
 from litert_cli.core import constants
-from litert_cli.core import omni
-from litert_cli.core import runners
+from litert_cli.runners import omni
 
 _WHISPER = "litert-community/whisper-tiny"
 _KOKORO = "litert-community/Kokoro-82M"

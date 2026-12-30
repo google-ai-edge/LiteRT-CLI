@@ -25,9 +25,9 @@ from unittest import mock
 from absl.testing import absltest
 from click import testing
 from litert_cli import litert
+from litert_cli import runners
 from litert_cli.commands.run import language_model
 from litert_cli.core import models as core_models
-from litert_cli.core import runners
 from litert_cli.core import utils
 
 

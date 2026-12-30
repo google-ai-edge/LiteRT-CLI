@@ -40,9 +40,9 @@ from typing import Any
 import wave
 
 import click
+from litert_cli import runners
 from litert_cli.core import constants
 from litert_cli.core import models
-from litert_cli.core import runners
 
 _PROGRAM = "litert-omni-stdio"
 _PROGRAM_ENV = "LITERT_OMNI_PROGRAM"

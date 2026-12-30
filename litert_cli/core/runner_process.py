@@ -34,7 +34,7 @@ import sys
 import threading
 from typing import Any
 
-from litert_cli.core import runners
+from litert_cli import runners
 
 _BYTES = ("audio", "image")
 

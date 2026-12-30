@@ -46,7 +46,7 @@ IMAGE = "image"  # Text to a picture.
 TASKS = (TRANSCRIPTION, SPEECH, IMAGE)
 
 # Runners of LiteRT CLI itself, as "module:class" by name.
-_BUILTIN = {"omni": "litert_cli.core.omni:OmniRunner"}
+_BUILTIN = {"omni": "litert_cli.runners.omni:OmniRunner"}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -142,7 +142,7 @@ def _load_class(name: str, load) -> Runner | None:
   try:
     runner = load()()
     if not isinstance(runner, Runner):
-      raise TypeError("not a subclass of litert_cli.core.runners.Runner")
+      raise TypeError("not a subclass of litert_cli.runners.Runner")
     return runner
   except Exception as e:  # pylint: disable=broad-exception-caught
     click.secho(

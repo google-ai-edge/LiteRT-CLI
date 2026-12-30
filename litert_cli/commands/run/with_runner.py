@@ -21,7 +21,7 @@ from collections.abc import Collection, Mapping, Sequence
 import pathlib
 
 import click
-from litert_cli.core import runners
+from litert_cli import runners
 
 _PARAMETERS = frozenset((
     "model",

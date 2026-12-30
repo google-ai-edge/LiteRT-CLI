@@ -23,7 +23,7 @@ import io
 import wave
 
 import huggingface_hub
-from litert_cli.core import runners
+from litert_cli import runners
 import numpy as np
 
 _REPO = "litert-community/wav2vec2-base-960h-LiteRT"

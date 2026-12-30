@@ -34,13 +34,13 @@ import time
 from typing import Any
 
 import click
+from litert_cli import runners
 from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
 from litert_cli.core import constants
 from litert_cli.core import deps
 from litert_cli.core import media_server
 from litert_cli.core import runner_process
-from litert_cli.core import runners
 
 # In the names of .litertlm files that only run on certain chips or in browsers.
 _SPECIAL_BUILD = re.compile(

@@ -25,8 +25,8 @@ import threading
 from unittest import mock
 
 from absl.testing import absltest
+from litert_cli import runners
 from litert_cli.core import media_server
-from litert_cli.core import runners
 
 
 class _Chat(http.server.BaseHTTPRequestHandler):

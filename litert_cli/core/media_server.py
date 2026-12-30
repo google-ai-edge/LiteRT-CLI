@@ -40,8 +40,8 @@ import time
 from typing import Any
 import urllib.parse
 
+from litert_cli import runners
 from litert_cli.core import runner_process
-from litert_cli.core import runners
 
 _ROUTES = {
     "/v1/audio/transcriptions": runners.TRANSCRIPTION,

@@ -266,7 +266,7 @@ def run_cmd(
   # A path is never for a runner; a model in the cache can be, also if its files
   # are .tflite.
   if not model.endswith(".tflite"):
-    from litert_cli.core import runners  # pylint: disable=g-import-not-at-top
+    from litert_cli import runners  # pylint: disable=g-import-not-at-top
 
     utils.restore_stderr()  # For warnings about runners.
     match = runners.find(model)
