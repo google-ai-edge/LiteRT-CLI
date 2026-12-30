@@ -15,15 +15,16 @@
 
 """HTTP server of `litert serve` for the models of runners.
 
-It answers these routes of the OpenAI API itself for the models of runners, and
-hands everything else to `litert-lm serve`, which runs behind it:
+Requests for a model of a `ServerRunner` go to its server, as they are.
+Everything else goes to `litert-lm serve`, which runs behind this one, but these
+routes of the OpenAI API, if they are for a model of an `EngineRunner`:
 
 - POST /v1/chat/completions
 - POST /v1/audio/transcriptions
 - POST /v1/audio/speech
 - POST /v1/images/generations
 
-GET /v1/models lists the models of both.
+GET /v1/models lists the models of all.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ from litert_cli import runners
 from litert_cli.core import chat_api
 from litert_cli.core import pieces
 from litert_cli.core import runner_process
+from litert_cli.core import server_process
 
 _ROUTES = {
     "/v1/audio/transcriptions": runners.AUDIO_TRANSCRIPTIONS,
@@ -143,7 +145,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       self.close_connection = True  # The rest of the request is not read.
       return
     path = self.path.partition("?")[0]
-    if (
+    if server := self.server.servers.get(self._model(body)):
+      try:
+        port = server.start()  # Again, if it has ended.
+      except runners.Error as e:
+        self._fail(500, str(e))
+        return
+      self._forward(body, port)
+    elif (
         path == "/v1/chat/completions"
         and self.command == "POST"
         and (model := self._chat_model(body))
@@ -158,15 +167,28 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       if self.command == "POST":
         self._answer(path, body)
       elif self.command == "OPTIONS" and self.server.chat_port:
-        self._forward(body)
+        self._forward(body, self.server.chat_port)
       else:
         self._fail(405, "Use POST.")
     elif path == "/v1/models" and self.command == "GET":
       self._list_models()
     elif self.server.chat_port:
-      self._forward(body)
+      self._forward(body, self.server.chat_port)
     else:
       self._fail(404, f"There is no chat model on this server for {path}.")
+
+  def _model(self, body: bytes) -> str | None:
+    """Returns the model that a request names, if servers of runners are there."""
+    if not self.server.servers or not body:
+      return None
+    kind = self.headers.get("Content-Type") or ""
+    try:
+      if self.headers.get_content_type() == "multipart/form-data":
+        return _parse_form(kind, body).get("model", b"").decode("utf-8")
+      model = json.loads(body)["model"]
+      return model if isinstance(model, str) else None
+    except (KeyError, TypeError, ValueError):
+      return None
 
   def _body(self) -> bytes | None:
     """Returns the body of a request, or None after refusing the request."""
@@ -329,7 +351,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     self._send_json({"created": int(time.time()), "data": images})
 
   def _list_models(self) -> None:
-    """Lists the models of both servers."""
+    """Lists the models of all servers."""
     models = []
     if self.server.chat_port:
       connection = http.client.HTTPConnection(
@@ -345,18 +367,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         connection.close()
     models += [
         {"id": name, "object": "model", "created": 0, "owned_by": "litert"}
-        for name in self.server.media
+        for name in (*self.server.media, *self.server.servers)
     ]
     self._send_json({"object": "list", "data": models})
 
-  def _forward(self, body: bytes) -> None:
-    """Hands a request to the chat server and its answer back as it comes."""
+  def _forward(self, body: bytes, port: int) -> None:
+    """Hands a request to another server and its answer back as it comes."""
     headers = {
         k: v
         for k, v in self.headers.items()
         if k.lower() not in _HOP_HEADERS and k.lower() != "content-length"
     }
-    connection = http.client.HTTPConnection("127.0.0.1", self.server.chat_port)
+    connection = http.client.HTTPConnection("127.0.0.1", port)
     try:
       try:
         connection.request(self.command, self.path, body or None, headers)
@@ -385,7 +407,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Media:
-  """A model of a runner."""
+  """A model of an `EngineRunner`."""
 
   def __init__(self, info: runners.ModelInfo, process: runner_process.Process):
     self.info = info
@@ -410,18 +432,21 @@ class Server(http.server.ThreadingHTTPServer):
       port: int,
       media: Mapping[str, Media],
       chat_port: int | None,
+      servers: Mapping[str, server_process.ServerProcess] | None = None,
   ):
     """Makes a server.
 
     Args:
       host: Address to listen on.
       port: Port to listen on.
-      media: The models of runners by name.
+      media: The models of an `EngineRunner` by name.
       chat_port: Port of `litert-lm serve` on this machine, if it runs. Can be
         set later.
+      servers: The servers of runners by the names of their models.
     """
     self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
     self.media = media
     self.chat_port = chat_port
+    self.servers = servers or {}
     self.is_local = _is_local(host)
     super().__init__((host, port), _Handler)

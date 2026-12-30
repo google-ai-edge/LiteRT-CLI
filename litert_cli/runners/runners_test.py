@@ -141,6 +141,20 @@ class RunnersTest(absltest.TestCase):
       self._install("a", runner)
       self.assertEqual(list(runners.find("org/m").info.apis), ["audio_speech"])
 
+  def test_a_runner_with_a_server(self):
+    class Server(runners.ServerRunner):
+      api_version = 1
+
+      def match(self, model: str) -> runners.ModelInfo | None:
+        return runners.ModelInfo(apis={"videos": ()})  # Only the server knows.
+
+      def server(self, model, port, settings):
+        raise AssertionError("not to be started")
+
+    self._install("a", Server)
+    self.assertEqual(runners.find("org/m").name, "a")
+    self.assertIn("litert serve org/m", self._run("--prompt=Hi", code=1))
+
   def test_an_installed_runner_comes_before_a_builtin_one(self):
     with (
         mock.patch.dict(runners._BUILTIN, mine="m:C"),  # pylint: disable=protected-access

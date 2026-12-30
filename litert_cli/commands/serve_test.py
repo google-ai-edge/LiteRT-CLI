@@ -347,6 +347,28 @@ class ServeTest(absltest.TestCase):
         runners.Settings("gpu", 99, {"weights": "int8"}),
     )
 
+  def test_a_server_of_a_runner(self):
+    runner = mock.Mock(spec=runners.ServerRunner)
+    info = runners.ModelInfo({runners.CHAT_COMPLETIONS: ()})
+    match = runners.Match("fake", runner, info)
+    self.enterContext(mock.patch.object(runners, "find", return_value=match))
+    process = self.enterContext(
+        mock.patch.object(serve.server_process, "ServerProcess")
+    )
+    server = self.enterContext(mock.patch.object(serve.media_server, "Server"))
+    self.enterContext(mock.patch.object(serve.signal, "signal"))
+    output = self._run("org/m", "--context-window=32768", "--accelerator=gpu")
+    self.assertIn("--model org/m --context-window 32768", output)
+    process.assert_called_once_with(
+        "org/m", runner, runners.Settings("gpu", 32768)
+    )
+    server.assert_called_once_with(
+        "127.0.0.1", 9379, {}, None, {"org/m": process.return_value}
+    )
+    process.return_value.start.assert_called_once_with()
+    process.return_value.close.assert_called_once_with()
+    self.assertEmpty(self.calls)
+
   def test_a_chat_server_does_not_stay_if_this_one_is_stopped(self):
     process = mock.Mock()
     process.poll.return_value = None

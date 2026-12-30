@@ -95,7 +95,7 @@ class MediaServerTest(absltest.TestCase):
     self.addCleanup(server.server_close)
     self.addCleanup(server.shutdown)
 
-  def _serve(self, chat_port: int | None):
+  def _serve(self, chat_port: int | None, servers=None):
     process = mock.Mock(ask=self._answer)
     media = {
         name: media_server.Media(runners.ModelInfo(apis=apis), process)
@@ -107,7 +107,7 @@ class MediaServerTest(absltest.TestCase):
             ("mind", {runners.CHAT_COMPLETIONS: ["max_completion_tokens"]}),
         )
     }
-    server = media_server.Server("127.0.0.1", 0, media, chat_port)
+    server = media_server.Server("127.0.0.1", 0, media, chat_port, servers)
     self._start(server)
     return server
 
@@ -355,6 +355,37 @@ class MediaServerTest(absltest.TestCase):
     self.assertEqual(answer, (418, b"/v1/x?y=1 Bearer k text"))
     status, _ = self._ask("/v1/x", "text", server=self._serve(None))
     self.assertEqual(status, 404)
+
+  def test_requests_for_a_server_of_a_runner_go_there_as_they_are(self):
+    own = mock.Mock()
+    own.start.return_value = self.chat.server_port
+    server = self._serve(None, {"org/own": own})
+    body = {"model": "org/own", "tools": [1], "new": "field"}
+    for path in ("/v1/chat/completions", "/v1/audio/speech", "/v1/messages"):
+      _, answer = self._ask(path, body, {"Authorization": "k"}, server=server)
+      self.assertEqual(answer.decode(), f"{path} k {json.dumps(body)}")
+    form, headers = self._form(b"sound", model="org/own")
+    _, answer = self._ask(
+        "/v1/audio/transcriptions", form, headers, server=server
+    )
+    self.assertEndsWith(answer, form)
+
+    for body in ({"model": "chat"}, {"model": ["org/own"]}, "[1]", "{", "\xff"):
+      status, _ = self._ask("/v1/chat/completions", body, server=server)
+      self.assertEqual(status, 404)
+    self.assertEqual(
+        self._ask(
+            "/v1/audio/speech", {"model": "voice", "input": "Hi"}, server=server
+        ),
+        (200, mock.ANY),
+    )
+    _, listed = self._ask("/v1/models", method="GET", server=server)
+    self.assertEqual(json.loads(listed)["data"][-1]["id"], "org/own")
+
+    own.start.side_effect = runners.Error("no memory")
+    status, answer = self._ask("/v1/x", {"model": "org/own"}, server=server)
+    self.assertEqual(status, 500)
+    self.assertIn(b"no memory", answer)
 
   def test_a_stream_comes_as_it_is_made(self):
     connection = http.client.HTTPConnection(

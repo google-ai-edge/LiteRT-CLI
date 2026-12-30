@@ -43,6 +43,7 @@ from litert_cli.core import constants
 from litert_cli.core import deps
 from litert_cli.core import media_server
 from litert_cli.core import runner_process
+from litert_cli.core import server_process
 
 # In the names of .litertlm files that only run on certain chips or in browsers.
 _SPECIAL_BUILD = re.compile(
@@ -175,11 +176,6 @@ def _write_config(
   return str(path)
 
 
-def _free_port() -> int:
-  with socket.create_server(("127.0.0.1", 0)) as s:
-    return s.getsockname()[1]
-
-
 def _start_chat_server(
     args: Sequence[str], port: int
 ) -> subprocess.Popen[bytes]:
@@ -227,22 +223,27 @@ def _serve_media(
     chat_args: Gives the arguments for litert-lm with a port, if there are chat
       models.
   """
-  processes = {
-      name: runner_process.Process(name, _settings_for(match, settings))
-      for name, match in media.items()
-  }
-  models = {m: media_server.Media(media[m].info, processes[m]) for m in media}
+  processes, models, servers = {}, {}, {}
+  for name, match in media.items():
+    own = _settings_for(match, settings)
+    if isinstance(match.runner, runners.ServerRunner):
+      servers[name] = processes[name] = server_process.ServerProcess(
+          name, match.runner, own
+      )
+    else:
+      processes[name] = runner_process.Process(name, own)
+      models[name] = media_server.Media(match.info, processes[name])
   chat = None
   # So that the processes end as well when this one is stopped.
   signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
   try:
-    with media_server.Server(host, port, models, None) as server:
+    with media_server.Server(host, port, models, None, servers) as server:
       for name, process in processes.items():
         click.echo(f"Loading {name}")
         process.start()
       if chat_args:
         # Not earlier: others could take the port while models are loaded.
-        server.chat_port = _free_port()
+        server.chat_port = server_process.free_port()
         chat = _start_chat_server(chat_args(server.chat_port), server.chat_port)
         # Without this server there is none, as if it ran alone.
         threading.Thread(

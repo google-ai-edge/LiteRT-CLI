@@ -44,12 +44,15 @@ The names are those of the OpenAI API: `/v1/audio/speech` is `audio_speech`, and
 its requests have the same fields. An engine has the methods for what its model
 can do. LiteRT CLI does the rest: options, files, HTTP, and a process for each
 model.
+
+If a package has a server with the OpenAI API already, it needs no engine. A
+`ServerRunner` with the command that starts the server is enough.
 """
 
 from __future__ import annotations
 
 import abc
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping, Sequence
 import dataclasses
 import importlib
 import importlib.metadata
@@ -190,7 +193,9 @@ class Engine:
 
 
 class Runner(abc.ABC):
-  """Knows some models. Made without arguments; see `EngineRunner`.
+  """Knows some models. An `EngineRunner` or a `ServerRunner`.
+
+  It is made without arguments.
 
   Attributes:
     api_version: The version of this interface that the runner is made for, as a
@@ -221,6 +226,49 @@ class EngineRunner(Runner):
     Args:
       model: As for `match`.
       settings: How to load it.
+
+    Raises:
+      Error: If that does not work.
+    """
+
+
+@dataclasses.dataclass(frozen=True)
+class Server:
+  """How to start a server.
+
+  Attributes:
+    command: The program and its arguments. It must stay in the foreground and
+      end when it gets SIGTERM.
+    env: Variables to add to its environment.
+    ready_path: Answers with an error 5xx, or not at all, until the server can
+      take requests.
+    ready_timeout: Seconds that this may take, with a download if the server
+      does one. The server is ended after that.
+  """
+
+  command: Sequence[str]
+  env: Mapping[str, str] = dataclasses.field(default_factory=dict)
+  ready_path: str = "/v1/models"
+  ready_timeout: float = 1800
+
+
+class ServerRunner(Runner):
+  """Has a program for its models that is a server with the OpenAI API.
+
+  `litert serve` starts one for each model and hands it the requests for that
+  model as clients send them, on any path. So the server must know the model by
+  the name that the user gave. It has to refuse what it cannot do; the fields in
+  `ModelInfo.apis` are not used.
+  """
+
+  @abc.abstractmethod
+  def server(self, model: str, port: int, settings: Settings) -> Server:
+    """Returns how to start the server. May download the model first.
+
+    Args:
+      model: As for `match`.
+      port: Port to listen on, at 127.0.0.1 only.
+      settings: How to load the model.
 
     Raises:
       Error: If that does not work.
@@ -298,7 +346,7 @@ def find(model: str) -> Match | None:
         continue
       # Others are for a later LiteRT CLI.
       apis = {k: v for k, v in info.apis.items() if k in APIS}
-      if not apis:
+      if not apis and not isinstance(runner, ServerRunner):
         raise ValueError(f"no known API among {list(info.apis)}")
       return Match(name, runner, dataclasses.replace(info, apis=apis))
     except Exception as e:  # pylint: disable=broad-exception-caught

@@ -133,6 +133,10 @@ def run(
   Raises:
     click.ClickException: If the request is wrong or the model fails.
   """
+  if isinstance(match.runner, runners.ServerRunner):
+    raise click.ClickException(
+        f"{model} has a server of its own: litert serve {model}"
+    )
   wrong = sorted(set(parameters) - _PARAMETERS)
   if wrong:
     raise click.UsageError(f"{', '.join(wrong)}: not for this model.")
