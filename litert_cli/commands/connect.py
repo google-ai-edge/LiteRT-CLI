@@ -244,7 +244,10 @@ def _write(path: pathlib.Path, text: str, force: bool) -> None:
     "--api-key",
     default="litert-local",
     show_default=True,
-    help="Key to send. `litert serve` does not check it.",
+    help=(
+        "Key to send (must match `litert serve --api-key` / `$LITERT_API_KEY`"
+        " when enabled)."
+    ),
 )
 @click.option(
     "--output",

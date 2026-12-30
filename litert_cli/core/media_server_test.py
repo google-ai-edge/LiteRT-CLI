@@ -367,6 +367,90 @@ class MediaServerTest(absltest.TestCase):
         self._ask("/v1/embeddings", {"model": "other", "input": "hi"})[0], 418
     )
 
+  def test_api_key_authentication(self):
+    process = mock.Mock(ask=self._answer)
+    media = {
+        "mind": media_server.Media(
+            runners.ModelInfo(apis={runners.CHAT_COMPLETIONS: []}), process
+        )
+    }
+    secured = media_server.Server(
+        "127.0.0.1", 0, media, None, api_key="top-secret"
+    )
+    self._start(secured)
+
+    # /health with a model body must NOT start or forward to a ServerRunner.
+    own = mock.Mock()
+    secured_with_own = media_server.Server(
+        "127.0.0.1", 0, media, None, {"org/own": own}, api_key="top-secret"
+    )
+    self._start(secured_with_own)
+    self.assertEqual(
+        self._ask(
+            "/health",
+            {"model": "org/own"},
+            method="GET",
+            server=secured_with_own,
+        ),
+        (200, b'{"status": "ok"}'),
+    )
+    own.start.assert_not_called()
+
+    # /health and OPTIONS remain accessible without a key.
+    self.assertEqual(self._ask("/health", method="GET", server=secured)[0], 200)
+    self.assertEqual(
+        self._ask("/v1/models", method="OPTIONS", server=secured)[0], 204
+    )
+    conn = http.client.HTTPConnection(
+        "127.0.0.1", secured.server_port, timeout=20
+    )
+    self.addCleanup(conn.close)
+    conn.request("OPTIONS", "/v1/models")
+    opt_resp = conn.getresponse()
+    opt_resp.read()
+    self.assertIn(
+        "X-API-Key", opt_resp.getheader("Access-Control-Allow-Headers") or ""
+    )
+    conn.request("GET", "/v1/models")
+    unauth = conn.getresponse()
+    unauth.read()
+    self.assertEqual(unauth.status, 401)
+    self.assertEqual(unauth.getheader("Connection"), "close")
+
+    # Missing or wrong key -> 401.
+    status, body = self._ask("/v1/models", method="GET", server=secured)
+    self.assertEqual(status, 401)
+    self.assertEqual(json.loads(body)["error"]["code"], "invalid_api_key")
+    self.assertEqual(
+        self._ask(
+            "/v1/models",
+            method="GET",
+            headers={"Authorization": "Bearer wrong"},
+            server=secured,
+        )[0],
+        401,
+    )
+
+    # Valid Bearer or X-API-Key -> 200.
+    self.assertEqual(
+        self._ask(
+            "/v1/models",
+            method="GET",
+            headers={"Authorization": "Bearer top-secret"},
+            server=secured,
+        )[0],
+        200,
+    )
+    self.assertEqual(
+        self._ask(
+            "/v1/models",
+            method="GET",
+            headers={"X-API-Key": "top-secret"},
+            server=secured,
+        )[0],
+        200,
+    )
+
   def test_server_runner_max_concurrent_queues_excess_requests(self):
     active = 0
     peak = 0

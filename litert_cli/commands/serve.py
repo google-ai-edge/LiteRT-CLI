@@ -211,6 +211,7 @@ def _serve_media(
     media: dict[str, runners.Match],
     settings: runners.Settings,
     chat_args: Callable[[int], Sequence[str]] | None,
+    api_key: str | None = None,
 ) -> None:
   """Serves speech and image models, with the chat server behind.
 
@@ -236,7 +237,10 @@ def _serve_media(
   # So that the processes end as well when this one is stopped.
   signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
   try:
-    with media_server.Server(host, port, models, None, servers) as server:
+    kwargs = {"api_key": api_key} if api_key else {}
+    with media_server.Server(
+        host, port, models, None, servers, **kwargs
+    ) as server:
       for name, process in processes.items():
         click.echo(f"Loading {name}")
         process.start()
@@ -419,6 +423,15 @@ def prepare_model(reference: str, *, targets: Collection[str] = ()) -> str:
         " silicon; elsewhere LiteRT-LM decides."
     ),
 )
+@click.option(
+    "--api-key",
+    envvar="LITERT_API_KEY",
+    default=None,
+    help=(
+        "Require this key via Authorization: Bearer or X-API-Key (also reads"
+        " $LITERT_API_KEY)."
+    ),
+)
 def serve_cmd(
     models: tuple[str, ...],
     host: str,
@@ -426,6 +439,7 @@ def serve_cmd(
     context_window: int | None,
     accelerator: str | None,
     model_params: tuple[str, ...],
+    api_key: str | None,
 ) -> None:
   """Serves models with an OpenAI-compatible API.
 
@@ -473,7 +487,8 @@ def serve_cmd(
   on_gpu = []
   if has_chat and not accelerator:
     on_gpu = lm_device.choose(names or _imported_models())
-  if host not in _LOOPBACK:
+  api_key = api_key.strip() if api_key else None
+  if host not in _LOOPBACK and not api_key:
     click.secho(
         f"Warning: everyone who can reach {host}:{port} can use the models.",
         fg="yellow",
@@ -497,6 +512,8 @@ def serve_cmd(
     connect += f" --context-window {context_window}"
     if port != 9379 or host not in ("127.0.0.1", "localhost"):
       connect += f" --base-url {url}"
+    if api_key:
+      connect += ' --api-key "$LITERT_API_KEY"'
     click.echo(f"Coding agent: {connect}")
   else:
     click.echo(
@@ -514,9 +531,10 @@ def serve_cmd(
       command += ["--config", _write_config(names, values, port, on_gpu)]
     return command
 
-  if media:  # Then the chat server is behind the other one.
+  if media or api_key:  # Then the chat server sits behind media_server.
     chat = functools.partial(chat_args, "127.0.0.1") if has_chat else None
     settings = runners.Settings(accelerator, context_window, options)
-    _serve_media(host, port, media, settings, chat)
+    kwargs = {"api_key": api_key} if api_key else {}
+    _serve_media(host, port, media, settings, chat, **kwargs)
   else:
     run_litert_lm(chat_args(host, port))

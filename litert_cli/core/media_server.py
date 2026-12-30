@@ -34,6 +34,7 @@ import base64
 from collections.abc import Iterator, Mapping
 import contextlib
 import email.message
+import hmac
 import http.client
 import http.server
 import ipaddress
@@ -196,21 +197,65 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     except (_ClientLeft, ConnectionError):
       self.close_connection = True
 
+  def _check_auth(self) -> bool:
+    """Verifies the optional API key in constant time, sending 401 on failure."""
+    expected = self.server.api_key
+    if not expected:
+      return True
+    provided = ""
+    auth = self.headers.get("Authorization") or ""
+    if auth:
+      scheme, _, token = auth.partition(" ")
+      if scheme.lower() == "bearer":
+        provided = token.strip()
+    if not provided:
+      provided = (self.headers.get("X-API-Key") or "").strip()
+    if provided and hmac.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    ):
+      return True
+    self.close_connection = True  # Avoid reading an unauthenticated body.
+    self.send_response(401)
+    self._send_cors()
+    self.send_header("Connection", "close")
+    self.send_header("WWW-Authenticate", "Bearer")
+    payload = json.dumps({
+        "error": {
+            "message": "Invalid or missing API key.",
+            "type": "invalid_request_error",
+            "param": None,
+            "code": "invalid_api_key",
+        }
+    }).encode()
+    self.send_header("Content-Type", "application/json")
+    self.send_header("Content-Length", str(len(payload)))
+    self.end_headers()
+    if self.command != "HEAD":
+      self.wfile.write(payload)
+    return False
+
   def _route(self) -> None:
+    path = self.path.partition("?")[0]
+    is_health = path == "/health" and self.command in ("GET", "HEAD")
+    if self.command != "OPTIONS" and not is_health and not self._check_auth():
+      return
     body = self._body()
     if body is None:
       self.close_connection = True  # The rest of the request is not read.
       return
-    path = self.path.partition("?")[0]
     if self.command == "OPTIONS":
       self.send_response(204)
       self._send_cors()
       self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
       self.send_header(
-          "Access-Control-Allow-Headers", "Authorization, Content-Type"
+          "Access-Control-Allow-Headers",
+          "Authorization, Content-Type, X-API-Key",
       )
       self.send_header("Content-Length", "0")
       self.end_headers()
+      return
+    if is_health:
+      self._send_json({"status": "ok"})
       return
     server_name = self._model(body) if self.server.servers else None
     if server_name and (server := self.server.servers.get(server_name)):
@@ -257,8 +302,6 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._answer(path, body)
       else:
         self._fail(405, "Use POST.")
-    elif path == "/health" and self.command in ("GET", "HEAD"):
-      self._send_json({"status": "ok"})
     elif path == "/v1/models" and self.command in ("GET", "HEAD"):
       self._list_models()
     elif path.startswith("/v1/models/") and self.command in ("GET", "HEAD"):
@@ -720,6 +763,7 @@ class Server(http.server.ThreadingHTTPServer):
       media: Mapping[str, Media],
       chat_port: int | None,
       servers: Mapping[str, server_process.ServerProcess] | None = None,
+      api_key: str | None = None,
   ):
     """Makes a server.
 
@@ -738,6 +782,7 @@ class Server(http.server.ThreadingHTTPServer):
     self._places_lock = threading.Lock()
     self._server_places: dict[str, tuple[int, threading.Semaphore]] = {}
     self.servers = servers or {}
+    self.api_key = (api_key.strip() or None) if api_key else None
     self.is_local = _is_local(host)
     super().__init__((host, port), _Handler)
 
