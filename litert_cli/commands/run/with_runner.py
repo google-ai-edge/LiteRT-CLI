@@ -13,16 +13,17 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Runs speech and image models for `litert run`."""
+"""Runs the models of runners for `litert run`."""
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 import pathlib
 from typing import Any
 
 import click
 from litert_cli import runners
+from litert_cli.core import chat_api
 from litert_cli.core import pieces
 
 _PARAMETERS = frozenset((
@@ -38,6 +39,7 @@ _PARAMETERS = frozenset((
 ))
 # For each API: what its models do, and an input for them.
 _USE = {
+    runners.CHAT_COMPLETIONS: 'chats. Give it a text: --prompt "..."',
     runners.AUDIO_TRANSCRIPTIONS: (
         "writes down speech. Give it a sound file: --input speech.wav"
     ),
@@ -46,7 +48,7 @@ _USE = {
 }
 
 
-def _number(value: str) -> str | int | float:
+def number(value: str) -> str | int | float:
   for kind in (int, float):
     try:
       return kind(value)
@@ -82,9 +84,28 @@ def _request(
       return runners.AUDIO_TRANSCRIPTIONS, {"file": sound}
   elif prompt and not files:
     for api in info.apis:
+      if api == runners.CHAT_COMPLETIONS:
+        return api, {"messages": [{"role": "user", "content": prompt}]}
       if api != runners.AUDIO_TRANSCRIPTIONS:
         return api, {runners.APIS[api]: prompt}
   raise click.UsageError(f"This model {_USE[next(iter(info.apis))]}")
+
+
+def _chat(answer: Iterator[Mapping[str, Any]], path: pathlib.Path | None):
+  """Prints an answer while it is made, or writes it to a file."""
+  text, finish = "", None
+  for piece in answer:
+    new = piece.get("content") or ""
+    text += new
+    finish = piece.get("finish_reason") or finish
+    if not path:
+      click.echo(new, nl=False)
+  if path:
+    path.write_text(text + "\n", encoding="utf-8")
+  else:
+    click.echo()
+  if finish == "length":
+    click.echo("The answer was cut off at the limit of tokens.", err=True)
 
 
 def run(
@@ -118,7 +139,7 @@ def run(
   if len(accelerators) > 1:
     raise click.UsageError("Choose one accelerator for this model.")
   api, request = _request(match.info, files, prompt)
-  given = {k: _number(v) for k, v in options.items()}
+  given = {k: number(v) for k, v in options.items()}
   settings = runners.Settings(
       accelerator=accelerators[0] if accelerators else None,
       options={k: given.pop(k) for k in match.info.settings if k in given},
@@ -133,11 +154,17 @@ def run(
     raise click.ClickException(f"No such folder: {path.parent}")
   try:
     request |= given
+    if api == runners.CHAT_COMPLETIONS:
+      request = chat_api.request(request, match.info.apis[api])
     runners.check(match.info, api, request)
     engine = match.runner.load(model, settings)
     try:
       answer = getattr(engine, api)(request)
-      if api == runners.AUDIO_TRANSCRIPTIONS:
+      if api == runners.CHAT_COMPLETIONS:
+        _chat(answer, path)
+        if not path:
+          return
+      elif api == runners.AUDIO_TRANSCRIPTIONS:
         text = pieces.text(answer)
         if not path:
           click.echo(text)

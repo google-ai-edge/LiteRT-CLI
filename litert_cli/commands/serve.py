@@ -17,7 +17,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+import dataclasses
 import filecmp
 import functools
 import json
@@ -37,6 +38,7 @@ import click
 from litert_cli import runners
 from litert_cli.commands import lm_device
 from litert_cli.commands import lm_hf
+from litert_cli.commands.run import with_runner
 from litert_cli.core import constants
 from litert_cli.core import deps
 from litert_cli.core import media_server
@@ -198,6 +200,16 @@ def _start_chat_server(
   )
 
 
+def _settings_for(
+    match: runners.Match, settings: runners.Settings
+) -> runners.Settings:
+  """Returns the settings without the options of other models."""
+  options = {
+      k: v for k, v in settings.options.items() if k in match.info.settings
+  }
+  return dataclasses.replace(settings, options=options)
+
+
 def _serve_media(
     host: str,
     port: int,
@@ -215,7 +227,10 @@ def _serve_media(
     chat_args: Gives the arguments for litert-lm with a port, if there are chat
       models.
   """
-  processes = {m: runner_process.Process(m, settings) for m in media}
+  processes = {
+      name: runner_process.Process(name, _settings_for(match, settings))
+      for name, match in media.items()
+  }
   models = {m: media_server.Media(media[m].info, processes[m]) for m in media}
   chat = None
   # So that the processes end as well when this one is stopped.
@@ -246,6 +261,27 @@ def _serve_media(
       process.close()
     if chat:
       runner_process.end(chat)
+
+
+def _load_options(
+    given: Sequence[str], media: Mapping[str, runners.Match]
+) -> dict[str, str | int | float]:
+  """Returns the settings that the user gave for loading models."""
+  known = sorted({o for m in media.values() for o in m.info.settings})
+  options = {}
+  for text in given:
+    key, separator, value = text.partition("=")
+    if not separator or key not in known:
+      raise click.UsageError(
+          f"--model-params {text}: "
+          + (
+              f"use KEY=VALUE with {', '.join(known)}."
+              if known
+              else "no model here has settings."
+          )
+      )
+    options[key] = with_runner.number(value)
+  return options
 
 
 def _imported_models() -> list[str]:
@@ -350,6 +386,12 @@ def prepare_model(reference: str) -> str:
     ),
 )
 @click.option(
+    "--model-params",
+    multiple=True,
+    metavar="KEY=VALUE",
+    help="Setting for loading the models of runners (experimental).",
+)
+@click.option(
     "--accelerator",
     type=click.Choice(["cpu", "gpu", "npu"]),
     help=(
@@ -363,6 +405,7 @@ def serve_cmd(
     port: int,
     context_window: int | None,
     accelerator: str | None,
+    model_params: tuple[str, ...],
 ) -> None:
   """Serves models with an OpenAI-compatible API.
 
@@ -373,8 +416,8 @@ def serve_cmd(
   This prepares the models and then runs `litert-lm serve`. One request is
   answered at a time; others wait. A model is loaded by its first request.
 
-  Speech and image models that a runner knows can be served as well, alone or
-  with language models (experimental). Each has a process of its own.
+  Models that a runner knows, such as speech and image models, can be served as
+  well, alone or with others (experimental). Each has a process of its own.
 
   Examples:
 
@@ -386,11 +429,16 @@ def serve_cmd(
   """
   _check_address(host, port)
   media = {m: match for m in models if (match := runners.find(m))}
+  options = _load_options(model_params, media)
   chat_models = [m for m in models if m not in media]
   has_chat = bool(chat_models) or not media
   if has_chat:
     deps.ensure_extra("lm")
   names = [prepare_model(m) for m in chat_models]
+  if both := sorted(set(names) & set(media)):
+    raise click.UsageError(
+        f"{both[0]} is the name of two models. Give the file another name."
+    )
   lm_device.warn_if_missing(accelerator)
   on_gpu = []
   if has_chat and not accelerator:
@@ -406,12 +454,16 @@ def serve_cmd(
   if names or media:
     click.echo(f"Models: {', '.join([*names, *media])}")
   click.echo(f"API: {url}/v1")
-  if not has_chat:
+  chats = [
+      *names,
+      *(m for m in media if runners.CHAT_COMPLETIONS in media[m].info.apis),
+  ]
+  if not has_chat and not chats:
     pass
   elif context_window:
     connect = "litert connect opencode --output opencode.json"
-    if names:
-      connect += f" --model {names[0]}"
+    if chats:
+      connect += f" --model {chats[0]}"
     connect += f" --context-window {context_window}"
     if port != 9379 or host not in ("127.0.0.1", "localhost"):
       connect += f" --base-url {url}"
@@ -434,7 +486,7 @@ def serve_cmd(
 
   if media:  # Then the chat server is behind the other one.
     chat = functools.partial(chat_args, "127.0.0.1") if has_chat else None
-    settings = runners.Settings(accelerator, context_window)
+    settings = runners.Settings(accelerator, context_window, options)
     _serve_media(host, port, media, settings, chat)
   else:
     run_litert_lm(chat_args(host, port))

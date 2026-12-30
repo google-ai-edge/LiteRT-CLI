@@ -48,6 +48,12 @@ class _Engine(runners.Engine):
     if request["input"] != "silence":
       yield {"audio": b"\1\0", "sample_rate": 8000}
 
+  def chat_completions(self, request):
+    self._log.append(request)
+    yield {"content": "Hel"}
+    yield {"content": "lo"}
+    yield {"finish_reason": "length"}
+
   def images_generations(self, request):
     self._log.append(request)
     yield {"image": b"PNG"}
@@ -186,6 +192,17 @@ class RunnersTest(absltest.TestCase):
     args = ("--input=a.wav", "--model-params=file=1")
     self.assertIn("cannot set file", self._run(*args, code=2))
     self.assertEmpty(self.log)
+
+  def test_chat(self):
+    self._install("a", _runner("chat_completions", self.log))
+    output = self._run("--prompt=Hi", "--model-params=seed=3")
+    self.assertStartsWith(output, "Hello\n")
+    self.assertIn("cut off", output)
+    messages = [{"role": "user", "content": "Hi"}]
+    self.assertEqual(self.log[1], {"messages": messages, "seed": 3})
+    self.assertIn("Wrote a.txt", self._run("--prompt=Hi", "--output=a.txt"))
+    self.assertEqual(pathlib.Path("a.txt").read_text(), "Hello\n")
+    self.assertIn("chats. Give it a text", self._run(code=2))
 
   def test_wrong_requests(self):
     self._install("a", _runner("audio_speech", self.log))

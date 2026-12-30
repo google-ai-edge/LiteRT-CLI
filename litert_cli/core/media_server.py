@@ -13,11 +13,12 @@
 # limitations under the License.
 # ==============================================================================
 
-"""HTTP server of `litert serve` for speech and image models.
+"""HTTP server of `litert serve` for the models of runners.
 
-It answers three routes of the OpenAI API itself and hands everything else to
-`litert-lm serve`, which runs behind it for chat models:
+It answers these routes of the OpenAI API itself for the models of runners, and
+hands everything else to `litert-lm serve`, which runs behind it:
 
+- POST /v1/chat/completions
 - POST /v1/audio/transcriptions
 - POST /v1/audio/speech
 - POST /v1/images/generations
@@ -29,18 +30,21 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Iterator, Mapping
+import contextlib
 import email.message
 import http.client
 import http.server
 import ipaddress
 import json
 import re
+import select
 import socket
 import time
 from typing import Any
 import urllib.parse
 
 from litert_cli import runners
+from litert_cli.core import chat_api
 from litert_cli.core import pieces
 from litert_cli.core import runner_process
 
@@ -139,7 +143,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       self.close_connection = True  # The rest of the request is not read.
       return
     path = self.path.partition("?")[0]
-    if path in _ROUTES:
+    if (
+        path == "/v1/chat/completions"
+        and self.command == "POST"
+        and (model := self._chat_model(body))
+    ):
+      try:
+        self._chat(model, json.loads(body))
+      except ValueError as e:
+        self._fail(400, str(e))
+      except runners.Error as e:
+        self._fail(500, str(e))
+    elif path in _ROUTES:
       if self.command == "POST":
         self._answer(path, body)
       elif self.command == "OPTIONS" and self.server.chat_port:
@@ -180,6 +195,53 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       self._fail(400, "The request is not complete.")
       return None
     return body
+
+  def _chat_model(self, body: bytes) -> Media | None:
+    """Returns the model of a runner that a chat is for, if it is for one."""
+    if self.headers.get_content_type() != "application/json":
+      return None
+    try:
+      model = self.server.media.get(json.loads(body)["model"])
+    except (KeyError, TypeError, ValueError):
+      return None
+    if model and runners.CHAT_COMPLETIONS in model.info.apis:
+      return model
+    return None
+
+  def _check_client(self) -> None:
+    """Raises an error if the client has left."""
+    readable, _, _ = select.select([self.connection], [], [], 0)
+    if readable and not self.connection.recv(1, socket.MSG_PEEK):
+      raise ConnectionResetError
+
+  def _chat(self, model: Media, fields: Mapping[str, Any]) -> None:
+    """Answers a chat, at once or in pieces."""
+    api = runners.CHAT_COMPLETIONS
+    request = chat_api.request(fields, model.info.apis[api])
+    with contextlib.closing(model.ask(api, request)) as answer:
+      try:
+        if not fields.get("stream"):
+          kept = []
+          for piece in answer:
+            kept.append(piece)
+            self._check_client()
+          self._send_json(chat_api.answer(fields, kept))
+          return
+        events = chat_api.events(fields, answer)
+        event = next(events)  # A wrong request fails here.
+        self.close_connection = True  # This is where the answer ends.
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        while event is not None:
+          self.wfile.write(f"data: {event}\n\n".encode())
+          self.wfile.flush()
+          self._check_client()
+          event = next(events, None)
+      except ConnectionError:
+        self.close_connection = True
 
   do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = do_HEAD = _handle
 
@@ -323,7 +385,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Media:
-  """A speech or image model of the server."""
+  """A model of a runner."""
 
   def __init__(self, info: runners.ModelInfo, process: runner_process.Process):
     self.info = info
@@ -354,7 +416,7 @@ class Server(http.server.ThreadingHTTPServer):
     Args:
       host: Address to listen on.
       port: Port to listen on.
-      media: The speech and image models by name.
+      media: The models of runners by name.
       chat_port: Port of `litert-lm serve` on this machine, if it runs. Can be
         set later.
     """

@@ -63,11 +63,13 @@ ENTRY_POINT_GROUP = "litert_cli.runners"
 # methods, fields and APIs that a runner can leave out do not change it.
 API_VERSION = 1
 
+CHAT_COMPLETIONS = "chat_completions"
 AUDIO_TRANSCRIPTIONS = "audio_transcriptions"
 AUDIO_SPEECH = "audio_speech"
 IMAGES_GENERATIONS = "images_generations"
 # What LiteRT CLI has, each with the field that a request always has.
 APIS = {
+    CHAT_COMPLETIONS: "messages",
     AUDIO_TRANSCRIPTIONS: "file",
     AUDIO_SPEECH: "input",
     IMAGES_GENERATIONS: "prompt",
@@ -124,6 +126,7 @@ class Engine:
   answer in one or more pieces, as soon as they are there:
 
     method                fields always there   a piece
+    chat_completions      messages: list        see there
     audio_transcriptions  file: bytes           text: str
     audio_speech          input: str            audio: bytes, sample_rate: int
     images_generations    prompt: str           image: bytes, a PNG file
@@ -138,6 +141,31 @@ class Engine:
   They raise Error if the engine has failed. It is closed then, and
   `litert serve` loads the model again for the next request.
   """
+
+  def chat_completions(
+      self, request: Mapping[str, Any]
+  ) -> Iterator[Mapping[str, Any]]:
+    """Yields the next answer in a conversation.
+
+    A piece has some of these fields, as in the API:
+
+      content            a text
+      reasoning_content  a text: what the model thinks before it answers
+      tool_calls         a list of {"function": {"name": ..., "arguments": ...}}
+                         with the arguments as JSON text, each call complete
+      finish_reason      "stop", or "length" if the answer was cut off
+      usage              {"prompt_tokens": ..., "completion_tokens": ...}
+
+    The last two come with the last piece.
+
+    The content of a message is a text. If `ModelInfo.apis` names `image_url` or
+    `input_audio` among the fields, it can also be a list of parts with those.
+
+    Args:
+      request: `messages`, and those of the other fields that the runner names,
+        such as `tools`, `response_format` and `max_completion_tokens`.
+    """
+    raise NotImplementedError
 
   def audio_transcriptions(
       self, request: Mapping[str, Any]

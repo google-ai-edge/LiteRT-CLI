@@ -71,6 +71,9 @@ class _Chat(http.server.BaseHTTPRequestHandler):
     self.wfile.write(text.encode())
 
 
+_HI = {"role": "user", "content": "Hi"}
+
+
 class MediaServerTest(absltest.TestCase):
 
   def setUp(self):
@@ -79,7 +82,9 @@ class MediaServerTest(absltest.TestCase):
         mock.patch.object(media_server._Handler, "log_message")  # pylint: disable=protected-access
     )
     self.asked = []
-    self.failure = None
+    self.failure = self.late_failure = None
+    self.more = 0
+    self.left = threading.Event()
     self.chat = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Chat)
     self.chat.go_on = threading.Event()
     self._start(self.chat)
@@ -99,6 +104,7 @@ class MediaServerTest(absltest.TestCase):
             ("voice", {runners.AUDIO_SPEECH: ["voice"]}),
             ("one-voice", {runners.AUDIO_SPEECH: []}),
             ("brush", {runners.IMAGES_GENERATIONS: ["seed", "size"]}),
+            ("mind", {runners.CHAT_COMPLETIONS: ["max_completion_tokens"]}),
         )
     }
     server = media_server.Server("127.0.0.1", 0, media, chat_port)
@@ -109,8 +115,28 @@ class MediaServerTest(absltest.TestCase):
     self.asked.append((api, request))
     if self.failure:
       raise self.failure
+    if api == runners.CHAT_COMPLETIONS:
+      yield from self._talk()
+      return
     yield {"text": " hel", "audio": b"\1\0", "sample_rate": 8000}
     yield {"text": "lo", "audio": b"\2\0", "image": b"PNG"}
+
+  def _talk(self):
+    try:
+      for text in ("He", "llo", *(["."] * self.more)):
+        yield {"content": text}
+      if self.late_failure:
+        raise self.late_failure
+      usage = {"prompt_tokens": 3, "completion_tokens": 2}
+      yield {"finish_reason": "length", "usage": usage}
+    except GeneratorExit:
+      self.left.set()
+      raise
+
+  def _chat(self, server=None, **fields):
+    fields = {"model": "mind", "messages": [_HI], **fields}
+    status, body = self._ask("/v1/chat/completions", fields, server=server)
+    return status, body.decode()
 
   def _ask(self, path, body=None, headers=None, method="POST", server=None):
     connection = http.client.HTTPConnection(
@@ -135,6 +161,55 @@ class MediaServerTest(absltest.TestCase):
     )
     body = "".join(parts).encode() + head.encode() + audio + b"\r\n--XyZ--\r\n"
     return body, {"Content-Type": "multipart/form-data; boundary=XyZ"}
+
+  def test_chat(self):
+    status, body = self._chat(max_tokens=5)
+    message = json.loads(body)["choices"][0]["message"]
+    self.assertEqual((status, message["content"]), (200, "Hello"))
+    request = {"messages": [_HI], "max_completion_tokens": 5}
+    self.assertEqual(self.asked, [(runners.CHAT_COMPLETIONS, request)])
+    status, body = self._chat(stream=True)
+    self.assertEqual(status, 200)
+    self.assertEndsWith(body, "data: [DONE]\n\n")
+    # Other models are for the chat server.
+    self.assertEqual(self._chat(model="chat")[0], 418)
+    self.assertEqual(self._chat(server=self._serve(None), model="x")[0], 404)
+
+  def test_failures_in_a_chat(self):
+    self.assertEqual(self._chat(messages=[])[0], 400)
+    status, body = self._chat(tools=[{"function": {"name": "f"}}])
+    self.assertEqual((status, "does not know tools" in body), (400, True))
+    self.assertEmpty(self.asked)
+    self.late_failure = runners.Error("gone")
+    status, body = self._chat(stream=True)
+    self.assertEqual((status, '"message": "gone"' in body), (200, True))
+    for error, code in (
+        (ValueError("long"), 400),
+        (runners.Error("gone"), 500),
+    ):
+      self.failure = error
+      for stream in (False, True):
+        status, body = self._chat(stream=stream)
+        self.assertEqual((status, str(error) in body), (code, True))
+
+  def test_only_post_asks_a_model(self):
+    fields = {"model": "mind", "messages": [_HI]}
+    status, _ = self._ask("/v1/chat/completions", fields, method="PUT")
+    self.assertNotEqual(status, 200)
+    self.assertEmpty(self.asked)
+
+  def test_a_client_that_leaves_ends_the_chat(self):
+    self.more = 10**7
+    for stream in (False, True):
+      self.left.clear()
+      body = json.dumps({"model": "mind", "messages": [_HI], "stream": stream})
+      connection = http.client.HTTPConnection(
+          "127.0.0.1", self.server.server_port
+      )
+      headers = {"Content-Type": "application/json"}
+      connection.request("POST", "/v1/chat/completions", body, headers)
+      connection.close()
+      self.assertTrue(self.left.wait(10))
 
   def test_transcription(self):
     sound = os.urandom(5000) + b"\r\n--Xy\r\n\r\n\0\r\n"
@@ -269,8 +344,8 @@ class MediaServerTest(absltest.TestCase):
 
   def test_models_of_both_are_listed(self):
     for server, expected in (
-        (self.server, ["chat", "ear", "voice", "one-voice", "brush"]),
-        (self._serve(None), ["ear", "voice", "one-voice", "brush"]),
+        (self.server, ["chat", "ear", "voice", "one-voice", "brush", "mind"]),
+        (self._serve(None), ["ear", "voice", "one-voice", "brush", "mind"]),
     ):
       _, body = self._ask("/v1/models", method="GET", server=server)
       self.assertEqual([m["id"] for m in json.loads(body)["data"]], expected)

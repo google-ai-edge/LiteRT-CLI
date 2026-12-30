@@ -1,0 +1,265 @@
+# Copyright 2026 The LiteRT CLI Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
+"""Chats in the API of OpenAI: what `litert serve` reads and writes."""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+import json
+import time
+from typing import Any
+import uuid
+
+from litert_cli import runners
+
+# About the service of OpenAI, or for LiteRT CLI. Engines do not get them.
+_NOT_FOR_ENGINES = frozenset((
+    "metadata",
+    "model",
+    "prompt_cache_key",
+    "safety_identifier",
+    "service_tier",
+    "store",
+    "stream",
+    "stream_options",
+    "user",
+))
+# Values that mean the same as no field, which some clients always send.
+_DEFAULTS = {
+    "frequency_penalty": 0,
+    "logprobs": False,
+    "n": 1,
+    "parallel_tool_calls": True,
+    "presence_penalty": 0,
+    "response_format": {"type": "text"},
+    "stop": [],
+    "tool_choice": "auto",
+    "tools": [],
+}
+_TYPES = {
+    "max_completion_tokens": int,
+    "response_format": dict,
+    "seed": int,
+    "stream_options": dict,
+    "temperature": (int, float),
+    "tools": list,
+    "top_p": (int, float),
+}
+_ROLES = ("system", "user", "assistant", "tool")
+
+
+def _content(message: Mapping[str, Any], known: Collection[str]) -> Any:
+  """Returns the content of a message: a text, or parts that are more."""
+  content = message.get("content")
+  if content is None and message.get("tool_calls"):
+    return ""
+  if isinstance(content, str):
+    return content
+  if not isinstance(content, list) or not all(
+      isinstance(p, dict) and isinstance(p.get("type"), str) for p in content
+  ):
+    raise ValueError("Each message needs a content.")
+  for part in content:
+    if part["type"] == "text" and not isinstance(part.get("text"), str):
+      raise ValueError("Each part of type text needs a text.")
+    if part["type"] != "text" and part["type"] not in known:
+      raise ValueError(f"This model does not take {part['type']}.")
+  if any(p["type"] != "text" for p in content):
+    return content
+  return "".join(p["text"] for p in content)
+
+
+def _check_call(call: Any) -> None:
+  """Raises ValueError if an earlier tool call is not as in the API."""
+  try:
+    name, arguments = call["function"]["name"], call["function"]["arguments"]
+    good = isinstance(name, str) and isinstance(json.loads(arguments), dict)
+    good = good and isinstance(call.get("id"), str)
+  except (KeyError, TypeError, ValueError):
+    good = False
+  if not good:
+    raise ValueError("A tool call needs an id, a name and arguments in JSON.")
+
+
+def _message(message: Any, known: Collection[str]) -> dict[str, Any]:
+  if not isinstance(message, dict) or "role" not in message:
+    raise ValueError("Each message needs a role.")
+  role = "system" if message["role"] == "developer" else message["role"]
+  if role not in _ROLES:
+    raise ValueError(f"There is no role {role!r}.")
+  calls = message.get("tool_calls") or []
+  if not isinstance(calls, list):
+    raise ValueError("tool_calls has the wrong type.")
+  for call in calls:
+    _check_call(call)
+  return {**message, "role": role, "content": _content(message, known)}
+
+
+def request(
+    fields: Mapping[str, Any], known: Collection[str]
+) -> dict[str, Any]:
+  """Returns the request for an engine.
+
+  The fields are those of the API, but there is one way to say each thing:
+  `max_completion_tokens` and not `max_tokens`, the role `system` and not
+  `developer`, a text and not parts of text, and no field with its default.
+
+  Args:
+    fields: The body of the request.
+    known: The fields that the engine understands.
+
+  Raises:
+    ValueError: If the request is wrong.
+  """
+  result = {
+      k: v
+      for k, v in fields.items()
+      if k not in _NOT_FOR_ENGINES
+      and v is not None
+      and (k not in _DEFAULTS or v != _DEFAULTS[k])
+  }
+  limit = result.pop("max_tokens", None)
+  if limit is not None:
+    result.setdefault("max_completion_tokens", limit)
+  for name, kind in _TYPES.items():
+    value = fields.get(name) if name == "stream_options" else result.get(name)
+    if value is not None and (
+        isinstance(value, bool) or not isinstance(value, kind)
+    ):
+      raise ValueError(f"{name} has the wrong type.")
+  for name, value in (
+      ("stream", fields.get("stream")),
+      (
+          "include_usage",
+          (fields.get("stream_options") or {}).get("include_usage"),
+      ),
+  ):
+    if value is not None and not isinstance(value, bool):
+      raise ValueError(f"{name} must be true or false.")
+  if result.get("max_completion_tokens", 1) < 1:
+    raise ValueError("max_tokens must be at least 1.")
+  if result.get("tool_choice") == "none":
+    result.pop("tools", None)
+    del result["tool_choice"]
+  for tool in result.get("tools", ()):
+    try:
+      tool["function"]["name"]  # pylint: disable=pointless-statement
+    except (KeyError, TypeError) as e:
+      raise ValueError("Each tool needs a function with a name.") from e
+  form = result.get("response_format")
+  if form and form.get("type") != "json_object":
+    schema = form.get("json_schema")
+    if form.get("type") != "json_schema" or not (
+        isinstance(schema, dict) and isinstance(schema.get("schema"), dict)
+    ):
+      raise ValueError("response_format is wrong.")
+  messages = result.get("messages")
+  if not isinstance(messages, list) or not messages:
+    raise ValueError("messages is missing.")
+  result["messages"] = [_message(m, known) for m in messages]
+  return result
+
+
+def _calls(
+    calls: Iterable[Mapping[str, Any]], first: int = 0
+) -> list[dict[str, Any]]:
+  return [
+      {"index": i, "id": f"call_{uuid.uuid4().hex[:24]}", "type": "function"}
+      | dict(call)
+      for i, call in enumerate(calls, first)
+  ]
+
+
+def _usage(last: Mapping[str, Any]) -> dict[str, Any]:
+  usage = {"prompt_tokens": 0, "completion_tokens": 0, **(last.get("usage") or {})}
+  total = usage["prompt_tokens"] + usage["completion_tokens"]
+  return {**usage, "total_tokens": total}
+
+
+def _head(fields: Mapping[str, Any], kind: str) -> dict[str, Any]:
+  return {
+      "id": f"chatcmpl-{uuid.uuid4().hex}",
+      "object": kind,
+      "created": int(time.time()),
+      "model": fields["model"],
+  }
+
+
+def answer(
+    fields: Mapping[str, Any], pieces: Sequence[Mapping[str, Any]]
+) -> dict[str, Any]:
+  """Returns the whole answer to a request."""
+  text = "".join(p.get("content") or "" for p in pieces)
+  calls = _calls(c for p in pieces for c in p.get("tool_calls") or ())
+  message = {"role": "assistant", "content": text}
+  reasoning = "".join(p.get("reasoning_content") or "" for p in pieces)
+  if reasoning:
+    message["reasoning_content"] = reasoning
+  last = pieces[-1] if pieces else {}
+  finish = last.get("finish_reason") or "stop"
+  if calls:
+    for call in calls:
+      del call["index"]
+    message.update(content=text or None, tool_calls=calls)
+    finish = "tool_calls"
+  choice = {"index": 0, "message": message, "finish_reason": finish}
+  return {
+      **_head(fields, "chat.completion"),
+      "choices": [choice],
+      "usage": _usage(last),
+  }
+
+
+def events(
+    fields: Mapping[str, Any], pieces: Iterator[Mapping[str, Any]]
+) -> Iterator[str]:
+  """Yields the events that stream an answer.
+
+  Args:
+    fields: The body of the request.
+    pieces: The answer of the engine.
+
+  Raises:
+    ValueError: If the request is wrong. Only before the first event.
+    runners.Error: If the engine has failed. Only before the first event; later
+      it is told in an event.
+  """
+  head = _head(fields, "chat.completion.chunk")
+
+  def event(delta: Mapping[str, Any], finish: str | None = None) -> str:
+    choice = {"index": 0, "delta": delta, "finish_reason": finish}
+    return json.dumps({**head, "choices": [choice]})
+
+  piece = last = next(pieces, {})
+  yield event({"role": "assistant", "content": ""})
+  count = 0
+  try:
+    while piece is not None:
+      last = piece
+      for name in ("reasoning_content", "content"):
+        if piece.get(name):
+          yield event({name: piece[name]})
+      if piece.get("tool_calls"):
+        yield event({"tool_calls": _calls(piece["tool_calls"], count)})
+        count += len(piece["tool_calls"])
+      piece = next(pieces, None)
+  except (ValueError, runners.Error) as e:
+    yield json.dumps({"error": {"message": str(e), "type": "server_error"}})
+    return
+  yield event({}, "tool_calls" if count else last.get("finish_reason") or "stop")
+  if (fields.get("stream_options") or {}).get("include_usage"):
+    yield json.dumps({**head, "choices": [], "usage": _usage(last)})
+  yield "[DONE]"

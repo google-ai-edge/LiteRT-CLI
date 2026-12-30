@@ -307,6 +307,46 @@ class ServeTest(absltest.TestCase):
     self.assertEndsWith(args(1234)[-1], "serve-9379.json")
     self.assertEqual({c[0] for c in self.calls}, {"import"})
 
+  def test_settings_for_the_models_of_runners(self):
+    info = runners.ModelInfo({runners.CHAT_COMPLETIONS: ()}, ["weights"])
+    match = runners.Match("fake", mock.Mock(), info)
+    find = self.enterContext(
+        mock.patch.object(runners, "find", return_value=match)
+    )
+    serve_media = self.enterContext(mock.patch.object(serve, "_serve_media"))
+    output = self._run(
+        "org/v", "--context-window=99", "--model-params=weights=int8"
+    )
+    self.assertIn("--model org/v --context-window 99", output)
+    self.assertEqual(
+        serve_media.call_args.args[3],
+        runners.Settings(context_window=99, options={"weights": "int8"}),
+    )
+    output = self._run("org/v", "--model-params=color=red", code=2)
+    self.assertIn("use KEY=VALUE with weights", output)
+    find.return_value = None
+    output = self._run("org/v", "--model-params=weights=int8", code=2)
+    self.assertIn("no model here has settings", output)
+
+  def test_two_models_cannot_have_one_name(self):
+    match = runners.Match("a", mock.Mock(), runners.ModelInfo({}))
+    self.enterContext(
+        mock.patch.object(
+            runners, "find", side_effect=lambda m: match if m == "small" else None
+        )
+    )
+    output = self._run(self._file("small.litertlm"), "small", code=2)
+    self.assertIn("small is the name of two models", output)
+
+  def test_models_only_get_their_own_settings(self):
+    info = runners.ModelInfo({"audio_speech": ()}, settings=["weights"])
+    match = runners.Match("a", mock.Mock(), info)
+    settings = runners.Settings("gpu", 99, {"weights": "int8", "color": "red"})
+    self.assertEqual(
+        serve._settings_for(match, settings),  # pylint: disable=protected-access
+        runners.Settings("gpu", 99, {"weights": "int8"}),
+    )
+
   def test_a_chat_server_does_not_stay_if_this_one_is_stopped(self):
     process = mock.Mock()
     process.poll.return_value = None
