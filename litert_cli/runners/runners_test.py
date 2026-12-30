@@ -19,14 +19,17 @@ import contextlib
 import importlib.metadata
 import io
 import pathlib
+import sys
 import types
 from unittest import mock
 
 from absl.testing import absltest
+import click
 from click import testing
 from litert_cli import litert
 from litert_cli import runners
 from litert_cli.commands.run import language_model
+from litert_cli.commands.run import with_runner
 from litert_cli.core import models as core_models
 from litert_cli.core import utils
 
@@ -297,6 +300,57 @@ class RunnersTest(absltest.TestCase):
     self.assertIn("Wrote a.txt", self._run("--prompt=Hi", "--output=a.txt"))
     self.assertEqual(pathlib.Path("a.txt").read_text(), "Hello\n")
     self.assertIn("chats. Give it a text", self._run(code=2))
+
+  def test_chat_without_a_prompt(self):
+    self._install("a", _runner("chat_completions", self.log))
+    self._run(code=2)  # Nobody is there to chat with.
+    lines = ["Hi", " ", "Again", EOFError]
+    with (
+        mock.patch.object(with_runner.sys, "stdin") as stdin,
+        mock.patch.object(with_runner, "input", create=True, side_effect=lines),
+        contextlib.redirect_stdout(io.StringIO()) as output,
+    ):
+      stdin.isatty.return_value = True
+      with_runner.run(
+          runners.find("org/m"), "org/m", (), None, None, (), {"seed": "3"}, ()
+      )
+    self.assertStartsWith(output.getvalue(), "Hello\nHello\n")
+    first, second = self.log[1:3]
+    self.assertEqual(first["seed"], 3)
+    self.assertEqual(
+        [m["content"] for m in second["messages"]], ["Hi", "Hello", "Again"]
+    )
+    self.assertEqual(self.log[-1], "closed")
+
+  def test_only_the_answers_of_a_chat_go_to_a_file(self):
+    self._install("a", _runner("chat_completions", self.log))
+    stdin = io.StringIO("Hi\nAgain\n")
+    stdin.isatty = lambda: True
+    with (
+        mock.patch.object(sys, "stdin", stdin),
+        contextlib.redirect_stdout(io.StringIO()) as output,
+        contextlib.redirect_stderr(io.StringIO()) as messages,
+    ):
+      with_runner.run(
+          runners.find("org/m"), "org/m", (), None, None, (), {}, ()
+      )
+    self.assertEqual(output.getvalue(), "Hello\nHello\n")
+    self.assertEqual(messages.getvalue().count("> "), 3)
+
+  def test_options_of_a_chat_are_checked_before_the_model_is_loaded(self):
+    self._install("a", _runner("chat_completions", self.log))
+    match = runners.find("org/m")
+    with mock.patch.object(with_runner.sys, "stdin") as stdin:
+      stdin.isatty.return_value = True
+      for option, message in (
+          ({"seed": "abc"}, "seed has the wrong type"),
+          ({"stop": "x"}, "does not know stop"),
+          ({"messages": "x"}, "cannot set messages"),
+      ):
+        with self.subTest(option):
+          with self.assertRaisesRegex(click.ClickException, message):
+            with_runner.run(match, "org/m", (), None, None, (), option, ())
+    self.assertEmpty(self.log)
 
   def test_wrong_requests(self):
     self._install("a", _runner("audio_speech", self.log))

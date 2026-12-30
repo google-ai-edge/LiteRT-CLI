@@ -100,6 +100,8 @@ from litert_cli.core import utils
             $ litert run litert-community/whisper-tiny --input speech.wav
 
             $ litert run litert-community/Kokoro-82M --prompt "Hello!"
+
+          A chat model of a runner chats without --prompt, as in 9.
         """),
 )
 @click.argument("model", type=str)
