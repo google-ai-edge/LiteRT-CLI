@@ -40,6 +40,7 @@ import json
 import re
 import selectors
 import socket
+import threading
 import time
 from typing import Any
 import urllib.parse
@@ -57,6 +58,9 @@ _ROUTES = {
 }
 _MAX_BODY = 200 * 1024 * 1024
 _MAX_IMAGES = 4
+# `litert-lm serve` answers one request at a time and lets 5 wait. macOS refuses
+# more, so they wait here.
+_MAX_CHATS = 4
 _PCM_RATE = 24000  # What clients of OpenAI expect without a file header.
 # Headers that belong to one connection only.
 _HOP_HEADERS = frozenset(
@@ -190,13 +194,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       if self.command == "POST":
         self._answer(path, body)
       elif self.command == "OPTIONS" and self.server.chat_port:
-        self._forward(body, self.server.chat_port)
+        self._forward_chat(body)
       else:
         self._fail(405, "Use POST.")
     elif path == "/v1/models" and self.command == "GET":
       self._list_models()
     elif self.server.chat_port:
-      self._forward(body, self.server.chat_port)
+      self._forward_chat(body)
     else:
       name = self._model(body)
       what = f"No model {name!r}" if name else "There is no chat model"
@@ -427,8 +431,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
           "127.0.0.1", self.server.chat_port
       )
       try:
-        connection.request("GET", "/v1/models")
-        models = json.loads(connection.getresponse().read())["data"]
+        with self._chat_place():
+          connection.request("GET", "/v1/models")
+          models = json.loads(connection.getresponse().read())["data"]
       except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
         self._fail(502, f"The chat server does not answer: {e}")
         return
@@ -439,6 +444,25 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         for name in (*self.server.media, *self.server.servers)
     ]
     self._send_json({"object": "list", "data": models})
+
+  @contextlib.contextmanager
+  def _chat_place(self) -> Iterator[None]:
+    """Waits for a place at `litert-lm serve`, as long as the client does."""
+    places = self.server.chat_places
+    waits = not places.acquire(blocking=False)
+    while waits and not places.acquire(timeout=0.2):
+      self._check_client()
+    try:
+      if waits:  # It may have left just before.
+        self._check_client()
+      yield
+    finally:
+      places.release()
+
+  def _forward_chat(self, body: bytes) -> None:
+    """Hands a request to `litert-lm serve`."""
+    with self._chat_place():
+      self._forward(body, self.server.chat_port)
 
   def _forward(self, body: bytes, port: int) -> None:
     """Hands a request to another server and its answer back as it comes."""
@@ -499,6 +523,7 @@ class Server(http.server.ThreadingHTTPServer):
   """The server. Listens once it is made."""
 
   daemon_threads = True
+  request_queue_size = 128  # Connections that wait to be accepted.
 
   def __init__(
       self,
@@ -521,6 +546,7 @@ class Server(http.server.ThreadingHTTPServer):
     self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
     self.media = media
     self.chat_port = chat_port
+    self.chat_places = threading.Semaphore(_MAX_CHATS)
     self.servers = servers or {}
     self.is_local = _is_local(host)
     super().__init__((host, port), _Handler)

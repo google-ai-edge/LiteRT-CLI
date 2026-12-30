@@ -25,6 +25,7 @@ import resource
 import socket
 import struct
 import threading
+import time
 from unittest import mock
 import wave
 
@@ -52,6 +53,17 @@ class _Chat(http.server.BaseHTTPRequestHandler):
       self.end_headers()
       self.wfile.write(b"part")
       self.close_connection = True
+      return
+    if body == "wait":
+      with self.server.lock:
+        self.server.now += 1
+        self.server.most = max(self.server.most, self.server.now)
+        if self.server.now == 4:
+          self.server.full.set()
+      self.server.go_on.wait(10)
+      with self.server.lock:
+        self.server.now -= 1
+      self._send("")
       return
     if body == "slow":
       if not self.connection.recv(1):  # Waits until the other side leaves.
@@ -94,6 +106,9 @@ class MediaServerTest(absltest.TestCase):
     self.left = threading.Event()
     self.chat = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Chat)
     self.chat.go_on = threading.Event()
+    self.chat.full = threading.Event()
+    self.chat.lock = threading.Lock()
+    self.chat.now = self.chat.most = 0
     self._start(self.chat)
     self.server = self._serve(self.chat.server_port)
 
@@ -463,6 +478,46 @@ class MediaServerTest(absltest.TestCase):
       self.addCleanup(os.close, file)
     self.assertEqual(self._chat()[0], 200)
     self.assertEqual(self._ask("/v1/x", "text")[0], 418)
+
+  def test_a_client_that_leaves_while_it_waits_is_not_asked_for(self):
+    places = self.server.chat_places
+    # Also if a place is free again before the first look at the client.
+    for seconds in (0.02, 1):
+      with self.subTest(seconds):
+        for _ in range(4):
+          self.assertTrue(places.acquire(timeout=5))
+        waits = threading.Event()
+        acquire = places.acquire
+
+        def wait(*args, acquire=acquire, waits=waits, **kwargs):
+          if "timeout" in kwargs:
+            waits.set()
+          return acquire(*args, **kwargs)
+
+        with mock.patch.object(places, "acquire", wait):
+          connection = http.client.HTTPConnection(
+              "127.0.0.1", self.server.server_port
+          )
+          connection.request("POST", "/v1/chat/completions", "slow")
+          self.assertTrue(waits.wait(10))
+          connection.close()
+          time.sleep(seconds)
+          for _ in range(4):
+            places.release()
+          self.assertFalse(self.chat.go_on.wait(1))  # Nothing has come there.
+
+  def test_many_chats_wait_for_the_server(self):
+    ask = lambda: got.append(self._ask("/v1/chat/completions", "wait")[0])
+    got = []
+    threads = [threading.Thread(target=ask) for _ in range(20)]
+    for thread in threads:
+      thread.start()
+    self.assertTrue(self.chat.full.wait(10))
+    self.chat.go_on.set()
+    for thread in threads:
+      thread.join()
+    self.assertEqual(got, [418] * 20)
+    self.assertEqual(self.chat.most, 4)
 
   def test_a_client_that_leaves_ends_the_connection_to_the_server(self):
     fail = self.enterContext(
