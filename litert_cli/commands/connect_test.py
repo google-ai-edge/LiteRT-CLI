@@ -21,6 +21,7 @@ import os
 import pathlib
 import stat
 import threading
+import tomllib
 
 from absl.testing import absltest
 from click import testing
@@ -147,6 +148,43 @@ class ConnectTest(absltest.TestCase):
     self.assertEqual(json.loads(path.read_text())["model"], "litert/a")
     self._run(*args, "--model=b", "--force")
     self.assertEqual(json.loads(path.read_text())["model"], "litert/b")
+
+  def test_codex_open_webui_and_list(self):
+    res = self._run("codex", "--model=org/m", "--api-key=secret")
+    parsed = tomllib.loads(res.stdout)
+    self.assertEqual(parsed["model"], "org/m")
+    self.assertEqual(parsed["model_provider"], "litert")
+    provider = parsed["model_providers"]["litert"]
+    self.assertEqual(provider["base_url"], "http://127.0.0.1:9379/v1")
+    self.assertEqual(provider["wire_api"], "responses")
+    self.assertIn(
+        'LITERT_API_KEY="${LITERT_API_KEY:-litert-local}"', res.stderr
+    )
+    self.assertNotIn("secret", res.stdout)
+    self.assertNotIn("secret", res.stderr)
+
+    # Supplementary Unicode characters (outside BMP) round-trip in TOML.
+    uni = self._run("codex", "--model=model-🚀")
+    self.assertEqual(tomllib.loads(uni.stdout)["model"], "model-🚀")
+
+    res = self._run("open-webui", "--model=org/m", "--api-key=secret-key")
+    self.assertIn("OPENAI_API_BASE_URL=http://127.0.0.1:9379/v1", res.stdout)
+    self.assertIn("OPENAI_API_KEY=secret-key", res.stdout)
+    self.assertIn("DEFAULT_MODELS=org/m", res.stdout)
+    self.assertIn("ENABLE_OLLAMA_API=false", res.stdout)
+    self.assertIn(
+        'OPENAI_API_KEY="${LITERT_API_KEY:-litert-local}"', res.stderr
+    )
+    self.assertNotIn("secret-key", res.stderr)
+
+    for bad_arg in ("--model=a\nINJECT=1", "--api-key=k\r\nX=1"):
+      with self.subTest(bad_arg):
+        bad = self._run("open-webui", "--model=m", bad_arg, code=2)
+        self.assertIn("newline", bad.stderr)
+
+    res = self._run("list")
+    for name in ("opencode", "pi", "codex", "open-webui"):
+      self.assertIn(name, res.stdout)
 
   def test_bad_address(self):
     for url in ("localhost:9379", "file:///etc", ""):
