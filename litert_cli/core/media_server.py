@@ -20,6 +20,7 @@ Everything else goes to `litert-lm serve`, which runs behind this one, but these
 routes of the OpenAI API, if they are for a model of an `EngineRunner`:
 
 - POST /v1/chat/completions
+- POST /v1/responses
 - POST /v1/audio/transcriptions
 - POST /v1/audio/speech
 - POST /v1/images/generations
@@ -52,6 +53,7 @@ import urllib.parse
 from litert_cli import runners
 from litert_cli.core import chat_api
 from litert_cli.core import pieces
+from litert_cli.core import responses_api
 from litert_cli.core import runner_process
 from litert_cli.core import server_process
 
@@ -337,22 +339,25 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return
         self._forward(body, port)
     elif (
-        path == "/v1/chat/completions"
+        path in ("/v1/chat/completions", "/v1/responses")
         and self.command == "POST"
         and (model := self._chat_model(body))
     ):
       try:
-        self._chat(model, json.loads(body))
+        if path == "/v1/responses":
+          self._responses(model, json.loads(body))
+        else:
+          self._chat(model, json.loads(body))
       except ValueError as e:
         self._fail(400, str(e))
       except runners.Error as e:
         self._fail(500, str(e))
     elif (
-        path == "/v1/chat/completions"
+        path in ("/v1/chat/completions", "/v1/responses")
         and self.command == "POST"
         and not self.server.chat_port
     ):
-      self._reject_chat(body)
+      self._reject_chat(body, path)
     elif path in _ROUTES:
       if self.command == "POST":
         self._answer(path, body)
@@ -441,6 +446,35 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._check_client()
         yield piece
 
+  def _send_sse(self, frames: Iterator[bytes]) -> None:
+    """Writes pre-formatted SSE frames using chunked HTTP/1.1 or HTTP/1.0."""
+    first = next(frames, None)  # A wrong request fails before headers are sent.
+    chunked = self.request_version != "HTTP/1.0"  # Which has no chunks.
+    self.send_response(200)
+    self._send_cors()
+    self.send_header("Content-Type", "text/event-stream")
+    self.send_header("Cache-Control", "no-cache")
+    if chunked:
+      self.send_header("Transfer-Encoding", "chunked")
+    else:
+      self.close_connection = True  # This is where the answer ends.
+      self.send_header("Connection", "close")
+    self.end_headers()
+    try:
+      frame = first
+      while frame is not None:
+        self.wfile.write(
+            b"%x\r\n%s\r\n" % (len(frame), frame) if chunked else frame
+        )
+        self.wfile.flush()
+        frame = next(frames, None)
+      if chunked:
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+    except Exception:
+      self.close_connection = True
+      raise
+
   def _chat(self, model: Media, fields: Mapping[str, Any]) -> None:
     """Answers a chat, at once or in pieces."""
     api = runners.CHAT_COMPLETIONS
@@ -453,35 +487,29 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if not fields.get("stream"):
           self._send_json(chat_api.answer(fields, list(answer)))
           return
-        events = chat_api.events(fields, answer)
-        event = next(events)  # A wrong request fails here.
-        chunked = self.request_version != "HTTP/1.0"  # Which has no chunks.
-        self.send_response(200)
-        self._send_cors()
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        if chunked:
-          self.send_header("Transfer-Encoding", "chunked")
-        else:
-          self.close_connection = True  # This is where the answer ends.
-          self.send_header("Connection", "close")
-        self.end_headers()
-        try:
-          while event is not None:
-            payload = f"data: {event}\n\n".encode()
-            self.wfile.write(
-                b"%x\r\n%s\r\n" % (len(payload), payload)
-                if chunked
-                else payload
-            )
-            self.wfile.flush()
-            event = next(events, None)
-          if chunked:
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
-        except Exception:
-          self.close_connection = True
-          raise
+        self._send_sse(
+            f"data: {ev}\n\n".encode() for ev in chat_api.events(fields, answer)
+        )
+
+  def _responses(self, model: Media, fields: Mapping[str, Any]) -> None:
+    """Answers an OpenAI `/v1/responses` request via `chat_completions`."""
+    chat_fields = responses_api.to_chat_fields(fields)
+    api = runners.CHAT_COMPLETIONS
+    known = model.info.apis[api]
+    request = chat_api.request(chat_fields, known)
+    stops = () if "stop" in known else tuple(request.pop("stop", ()))
+    model_name = str(fields["model"])
+    with contextlib.closing(self._ask(model, api, request)) as raw_answer:
+      answer = chat_api.apply_stop(raw_answer, stops) if stops else raw_answer
+      with contextlib.closing(answer):
+        if not fields.get("stream"):
+          chat_resp = chat_api.answer(chat_fields, list(answer))
+          self._send_json(responses_api.answer(model_name, chat_resp))
+          return
+        self._send_sse(
+            f"event: {kind}\ndata: {data}\n\n".encode()
+            for kind, data in responses_api.events(model_name, answer)
+        )
 
   do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = do_HEAD = _handle
 
@@ -668,7 +696,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       images.append({"b64_json": base64.b64encode(image).decode("ascii")})
     self._send_json({"created": int(time.time()), "data": images})
 
-  def _reject_chat(self, body: bytes) -> None:
+  def _reject_chat(
+      self, body: bytes, path: str = "/v1/chat/completions"
+  ) -> None:
     """Returns 400 for malformed/missing-model chat requests, else 404."""
     if self.headers.get_content_type() != "application/json":
       self._fail(400, "Send JSON with Content-Type: application/json.")
@@ -687,7 +717,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       return
     self._fail(
         404,
-        f"No model {name!r} on this server for /v1/chat/completions.",
+        f"No model {name!r} on this server for {path}.",
         code="model_not_found",
         param="model",
     )

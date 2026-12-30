@@ -367,6 +367,33 @@ class MediaServerTest(absltest.TestCase):
         self._ask("/v1/embeddings", {"model": "other", "input": "hi"})[0], 418
     )
 
+  def test_responses_bridge_for_engine_runner(self):
+    status, body = self._ask(
+        "/v1/responses",
+        {"model": "mind", "input": "hi", "max_output_tokens": 5},
+    )
+    self.assertEqual(status, 200)
+    data = json.loads(body)
+    self.assertEqual(data["object"], "response")
+    self.assertEqual(data["output_text"], "Hello")
+    self.assertEqual(data["status"], "incomplete")  # _talk finishes with length
+    self.assertEqual(data["usage"]["input_tokens"], 3)
+
+    # Streaming SSE emits output_text.delta and response.completed.
+    status, body = self._ask(
+        "/v1/responses",
+        {"model": "mind", "input": "hi", "stream": True},
+    )
+    self.assertEqual(status, 200)
+    text = body.decode()
+    self.assertIn("event: response.output_text.delta\n", text)
+    self.assertIn("event: response.incomplete\n", text)
+
+    # Unknown model still forwards to chat_port when configured.
+    self.assertEqual(
+        self._ask("/v1/responses", {"model": "other", "input": "hi"})[0], 418
+    )
+
   def test_chunked_sse_reuses_client_connection_and_pool_reuses_upstream(self):
     # Two consecutive HTTP/1.1 streaming SSE turns keep the same TCP socket.
     conn = http.client.HTTPConnection(
