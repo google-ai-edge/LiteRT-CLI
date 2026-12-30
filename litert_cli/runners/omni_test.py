@@ -122,6 +122,25 @@ class OmniTest(absltest.TestCase):
         {"id": 1, "language": "en", "audio_file": "YWJj"},
     )
 
+  def test_languages(self):
+    for model, language, sent in (
+        (_WHISPER, "fr", "fr"),
+        ("litert-community/moonshine-tiny", "en-US", None),
+    ):
+      with self.subTest(model):
+        engine = self._load(model)
+        ask = {"file": b"abc", "language": language}
+        list(engine.audio_transcriptions(ask))
+        self.assertEqual(json.loads(self._logged()[-1]).get("language"), sent)
+    with self.assertRaisesRegex(ValueError, "can only be en"):
+      next(engine.audio_transcriptions({"file": b"abc", "language": "fr"}))
+
+  def test_models_that_find_out_the_language_have_no_choice(self):
+    info = runners.find("litert-community/parakeet-tdt-0.6b-v3").info
+    api = runners.AUDIO_TRANSCRIPTIONS
+    with self.assertRaisesRegex(ValueError, "does not know language"):
+      runners.check(info, api, {"file": b"abc", "language": "fr"})
+
   def test_speech_comes_in_pieces_and_the_model_stays_loaded(self):
     engine = self._load(_KOKORO)
     piece = {"audio": bytes(8), "sample_rate": 24000}
@@ -207,11 +226,14 @@ class OmniTest(absltest.TestCase):
     self._load(_BONSAI)
     self._load(_BONSAI, "cpu")
     backends = [
-        [a for a in args.split() if a.startswith(("--backend", "--gpu"))]
+        [a for a in args.split() if a.startswith("--backend")]
         for args in self._logged()
     ]
-    gpu = ["--backend=gpu", "--gpu_precision=fp32"]
-    self.assertEqual(backends, [["--backend=cpu"], gpu, ["--backend=cpu"]])
+    self.assertEqual(
+        backends, [["--backend=cpu"], ["--backend=gpu"], ["--backend=cpu"]]
+    )
+    # Without this, some models give black pictures or no text on a GPU.
+    self.assertIn("--gpu_precision=fp32", self._logged()[1])
 
   def test_threads(self):
     for cpus, expected in ((None, 4), (2, 4), (20, 10), (128, 16)):

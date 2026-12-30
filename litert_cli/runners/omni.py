@@ -57,7 +57,7 @@ class _Model:
   revision: str
   file: str
   fields: tuple[str, ...]  # What a request may set.
-  gpu_flags: tuple[str, ...] = ()
+  languages: tuple[str, ...] = ()  # If it only knows these and has no choice.
 
 
 _MODELS = (
@@ -70,6 +70,40 @@ _MODELS = (
         ("language",),
     ),
     _Model(
+        runners.AUDIO_TRANSCRIPTIONS,
+        "moonshine-tiny",
+        "litert-community/moonshine-tiny",
+        "152d4b5527c532b79cf264a6cf414b7a07978c0b",
+        "moonshine_tiny_5s_i8.litertlm",
+        ("language",),
+        languages=("en",),
+    ),
+    _Model(
+        runners.AUDIO_TRANSCRIPTIONS,
+        "parakeet-ctc-0.6b",
+        "litert-community/parakeet-ctc-0.6b",
+        "f10b4adb8ecac38207c2391b5c961aaa4e4d3ea3",
+        "parakeet_ctc_0.6b_5s_i8.litertlm",
+        ("language",),
+        languages=("en",),
+    ),
+    _Model(
+        runners.AUDIO_TRANSCRIPTIONS,
+        "parakeet-tdt-0.6b-v3",
+        "litert-community/parakeet-tdt-0.6b-v3",
+        "d4eae169c98e8e74706426bf2f81c5402fdf2ae6",
+        "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
+        (),  # It finds out the language itself.
+    ),
+    _Model(
+        runners.AUDIO_TRANSCRIPTIONS,
+        "qwen3-asr-0.6b",
+        "litert-community/Qwen3-ASR-0.6B",
+        "5028edc410addd0f9cf0b35a58a38aeb8bea4604",
+        "qwen3_asr_0.6b_5s_i8.litertlm",
+        (),  # It finds out the language itself.
+    ),
+    _Model(
         runners.AUDIO_SPEECH,
         "kokoro",
         "litert-community/Kokoro-82M",
@@ -78,14 +112,20 @@ _MODELS = (
         ("voice", "language"),
     ),
     _Model(
+        runners.AUDIO_SPEECH,
+        "qwen3-tts",
+        "litert-community/Qwen3-TTS-12Hz-0.6B-Base",
+        "074f4d9640011bf2084be8cc87db6f5433d3f859",
+        "qwen3_tts_int8_v2.litertlm",
+        ("language",),
+    ),
+    _Model(
         runners.IMAGES_GENERATIONS,
         "bonsai-flux2",
         "litert-community/Bonsai-Image-ternary-4B",
         "06b2190f95c434cfcfb675d5aa2b651301015dbe",
         "bonsai-flux2-4b.litertlm",
         ("size", "steps", "seed"),
-        # In half precision the picture is black.
-        ("--gpu_precision=fp32",),
     ),
 )
 
@@ -201,7 +241,9 @@ class _Program(runners.Engine):
         f"--backend={accelerator}",
         f"--cache_dir={pathlib.Path(constants.LITERT_CLI_CACHE_DIR) / 'omni'}",
         f"--num_threads={_threads()}",
-        *(model.gpu_flags if accelerator == "gpu" else ()),
+        # Only for GPUs. In half precision, which is hardly faster, some models
+        # give black pictures or no text.
+        "--gpu_precision=fp32",
     ]
     self._log = tempfile.TemporaryFile()
     try:
@@ -284,6 +326,11 @@ class _Program(runners.Engine):
   ) -> Iterator[dict[str, Any]]:
     sound = base64.b64encode(request["file"]).decode("ascii")
     names = _names(request, "language")
+    known = self._model.languages
+    if known:
+      language = names.pop("language", None)
+      if language and language.lower().split("-")[0] not in known:
+        raise ValueError(f"language can only be {' or '.join(known)}.")
     for answer in self._ask({"audio_file": sound, **names}):
       yield {"text": answer.get("text", "")}
 
