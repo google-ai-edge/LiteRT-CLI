@@ -237,6 +237,10 @@ class RunnersTest(absltest.TestCase):
     self._install("a", Server)
     self.assertEqual(runners.find("org/m").name, "a")
     self.assertIn("litert serve org/m", self._run("--prompt=Hi", code=1))
+    for bad in (0, -1, True, 1.0, 1.5, float("nan"), "2"):
+      with self.subTest(bad=bad):
+        with self.assertRaises(ValueError):
+          runners.Server(["x"], max_concurrent=bad)  # type: ignore[arg-type]
 
   def test_embeddings_runner_directs_to_serve(self):
     self._install("a", _runner(runners.EMBEDDINGS, self.log))

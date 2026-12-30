@@ -277,12 +277,23 @@ class Server:
       take requests.
     ready_timeout: Seconds that this may take, with a download if the server
       does one. The server is ended after that.
+    max_concurrent: Maximum requests forwarded to this server at once, or None
+      for no limit (for example, a server that handles its own queuing).
   """
 
   command: Sequence[str]
   env: Mapping[str, str] = dataclasses.field(default_factory=dict)
   ready_path: str = "/v1/models"
   ready_timeout: float = 1800
+  max_concurrent: int | None = None
+
+  def __post_init__(self) -> None:
+    if self.max_concurrent is not None and (
+        isinstance(self.max_concurrent, bool)
+        or not isinstance(self.max_concurrent, int)
+        or self.max_concurrent < 1
+    ):
+      raise ValueError("max_concurrent must be a positive integer or None.")
 
 
 class ServerRunner(Runner):

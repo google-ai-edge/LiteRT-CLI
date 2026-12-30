@@ -54,6 +54,7 @@ class ServerProcess:
     self._process: subprocess.Popen[bytes] | None = None
     self._port = 0
     self._closed = False
+    self.max_concurrent: int | None = None
 
   def start(self) -> int:
     """Starts the program if it does not run, and returns its port.
@@ -83,6 +84,7 @@ class ServerProcess:
               f"Cannot start {server.command[0]}: {e.strerror}"
           ) from e
         self._process, self._port = process, port
+        self.max_concurrent = server.max_concurrent
       try:
         self._wait(process, port, server)
       except BaseException:  # Also if the user interrupts it.

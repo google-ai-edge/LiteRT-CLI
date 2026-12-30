@@ -367,6 +367,80 @@ class MediaServerTest(absltest.TestCase):
         self._ask("/v1/embeddings", {"model": "other", "input": "hi"})[0], 418
     )
 
+  def test_server_runner_max_concurrent_queues_excess_requests(self):
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    entered = threading.Event()
+    gate = threading.Event()
+
+    class _Slow(http.server.BaseHTTPRequestHandler):
+
+      def do_POST(self):  # pylint: disable=invalid-name
+        nonlocal active, peak
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        with lock:
+          active += 1
+          peak = max(peak, active)
+        entered.set()
+        gate.wait(5)
+        with lock:
+          active -= 1
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+      def log_message(self, *args):  # pylint: disable=arguments-differ
+        pass
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Slow)
+    self._start(upstream)
+    own = mock.Mock(max_concurrent=1)
+    own.start.return_value = upstream.server_port
+    server = self._serve(None, {"org/slow": own})
+
+    results: list[int] = []
+
+    def call():
+      results.append(
+          self._ask(
+              "/v1/chat/completions", {"model": "org/slow"}, server=server
+          )[0]
+      )
+
+    places = server.places_for("org/slow", 1)
+    assert places is not None
+    orig_acquire = places.acquire
+    waiters: set[int] = set()
+    two_queued = threading.Event()
+
+    def tracked_acquire(*args, **kwargs):
+      if "timeout" in kwargs:
+        with lock:
+          waiters.add(threading.get_ident())
+          if len(waiters) >= 2:
+            two_queued.set()
+      return orig_acquire(*args, **kwargs)
+
+    with mock.patch.object(places, "acquire", tracked_acquire):
+      threads = [threading.Thread(target=call) for _ in range(3)]
+      for t in threads:
+        t.start()
+      self.assertTrue(entered.wait(5))
+      self.assertTrue(two_queued.wait(5))
+      self.assertEqual(peak, 1)
+      gate.set()
+      for t in threads:
+        t.join(5)
+    self.assertEqual(results, [200, 200, 200])
+    self.assertEqual(peak, 1)
+
+    with self.assertRaises(ValueError):
+      runners.Server(command=("x",), max_concurrent=0)
+
   def test_chat_stop_sequence_handled_for_runners_without_stop(self):
     status, body = self._chat(stop="ll")
     self.assertEqual(status, 200)

@@ -212,15 +212,29 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       self.send_header("Content-Length", "0")
       self.end_headers()
       return
-    if server := (
-        self.server.servers and self.server.servers.get(self._model(body))
-    ):
-      try:
-        port = server.start()  # Again, if it has ended.
-      except runners.Error as e:
-        self._fail(500, str(e))
-        return
-      self._forward(body, port)
+    server_name = self._model(body) if self.server.servers else None
+    if server_name and (server := self.server.servers.get(server_name)):
+      places = self.server.places_for(
+          server_name, getattr(server, "max_concurrent", None)
+      )
+      port = 0
+      if places is None:
+        try:
+          port = server.start()  # Populates max_concurrent on first start.
+        except runners.Error as e:
+          self._fail(500, str(e))
+          return
+        places = self.server.places_for(
+            server_name, getattr(server, "max_concurrent", None)
+        )
+      with self._acquire_place(places):
+        if places is not None:
+          try:
+            port = server.start()  # Refresh if it crashed while waiting.
+          except runners.Error as e:
+            self._fail(500, str(e))
+            return
+        self._forward(body, port)
     elif (
         path == "/v1/chat/completions"
         and self.command == "POST"
@@ -607,9 +621,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     )
 
   @contextlib.contextmanager
-  def _chat_place(self) -> Iterator[None]:
-    """Waits for a place at `litert-lm serve`, as long as the client does."""
-    places = self.server.chat_places
+  def _acquire_place(
+      self, places: threading.Semaphore | None
+  ) -> Iterator[None]:
+    """Waits for a concurrency slot, stopping if the client leaves."""
+    if places is None:
+      yield
+      return
     waits = not places.acquire(blocking=False)
     while waits and not places.acquire(timeout=0.2):
       self._check_client()
@@ -619,6 +637,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       yield
     finally:
       places.release()
+
+  @contextlib.contextmanager
+  def _chat_place(self) -> Iterator[None]:
+    """Waits for a place at `litert-lm serve`, as long as the client does."""
+    with self._acquire_place(self.server.chat_places):
+      yield
 
   def _forward_chat(self, body: bytes) -> None:
     """Hands a request to `litert-lm serve`."""
@@ -711,6 +735,21 @@ class Server(http.server.ThreadingHTTPServer):
     self.media = media
     self.chat_port = chat_port
     self.chat_places = threading.Semaphore(_MAX_CHATS)
+    self._places_lock = threading.Lock()
+    self._server_places: dict[str, tuple[int, threading.Semaphore]] = {}
     self.servers = servers or {}
     self.is_local = _is_local(host)
     super().__init__((host, port), _Handler)
+
+  def places_for(
+      self, name: str, limit: int | None
+  ) -> threading.Semaphore | None:
+    """Returns the concurrency semaphore for a `ServerRunner`, if limited."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+      return None
+    with self._places_lock:
+      entry = self._server_places.get(name)
+      if entry is None or entry[0] != limit:
+        entry = (limit, threading.Semaphore(limit))
+        self._server_places[name] = entry
+      return entry[1]
