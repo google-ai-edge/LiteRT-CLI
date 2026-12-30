@@ -147,6 +147,39 @@ class ChatApiTest(absltest.TestCase):
         with self.assertRaisesRegex(ValueError, message):
           self._request(**fields)
 
+  def test_openai_validation_and_stop_normalization(self):
+    self.assertEqual(self._request(stop="END")["stop"], ["END"])
+    self.assertNotIn("stop", self._request(stop=""))
+    self.assertEqual(self._request(stop=["a", "", "b"])["stop"], ["a", "b"])
+    self.assertEqual(
+        self._request(
+            tools=[_TOOL],
+            tool_choice={"type": "function", "function": {"name": "f"}},
+        )["tool_choice"]["function"]["name"],
+        "f",
+    )
+    for bad in (
+        {"temperature": -0.1},
+        {"temperature": 2.5},
+        {"temperature": float("nan")},
+        {"temperature": 10**400},
+        {"top_p": 0},
+        {"top_p": 1.5},
+        {"top_p": 10**400},
+        {"stop": [1]},
+        {"messages": [{"role": "tool", "content": "ok"}]},
+        {
+            "tools": [_TOOL],
+            "tool_choice": {"type": "function", "function": {"name": "nope"}},
+        },
+        {"tool_choice": "invalid"},
+        {"tool_choice": "required"},
+        {"tools": [], "tool_choice": "required"},
+    ):
+      with self.subTest(bad):
+        with self.assertRaises(ValueError):
+          self._request(**bad)
+
   def test_answer(self):
     pieces = [
         {"reasoning_content": "hm"},

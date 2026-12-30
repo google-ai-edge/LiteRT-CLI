@@ -196,6 +196,118 @@ class MediaServerTest(absltest.TestCase):
     body = "".join(parts).encode() + head.encode() + audio + b"\r\n--XyZ--\r\n"
     return body, {"Content-Type": "multipart/form-data; boundary=XyZ"}
 
+  def test_retrieve_model_cors_and_chat_errors(self):
+    status, body = self._ask("/v1/models/mind", method="GET")
+    self.assertEqual((status, json.loads(body)["id"]), (200, "mind"))
+    status, body = self._ask("/v1/models/missing", method="GET")
+    self.assertEqual(status, 404)
+    self.assertEqual(json.loads(body)["error"]["code"], "model_not_found")
+
+    # Local-origin CORS preflight succeeds; non-local is still 403.
+    connection = http.client.HTTPConnection(
+        "127.0.0.1", self.server.server_port, timeout=20
+    )
+    self.addCleanup(connection.close)
+    connection.request(
+        "OPTIONS",
+        "/v1/chat/completions",
+        headers={"Origin": "http://localhost:3000"},
+    )
+    resp = connection.getresponse()
+    resp.read()
+    self.assertEqual(resp.status, 204)
+    self.assertEqual(
+        resp.getheader("Access-Control-Allow-Origin"), "http://localhost:3000"
+    )
+
+    # Forwarded backend and streaming PCM responses include CORS for localhost.
+    connection.request(
+        "POST",
+        "/v1/x",
+        body="text",
+        headers={"Origin": "http://localhost:3000"},
+    )
+    resp = connection.getresponse()
+    resp.read()
+    self.assertEqual(
+        resp.getheader("Access-Control-Allow-Origin"), "http://localhost:3000"
+    )
+
+    self.rate = 24000
+    pcm_body = json.dumps(
+        {"model": "voice", "input": "Hi", "response_format": "pcm"}
+    )
+    connection.request(
+        "POST",
+        "/v1/audio/speech",
+        body=pcm_body,
+        headers={
+            "Content-Type": "application/json",
+            "Origin": "http://localhost:3000",
+        },
+    )
+    resp = connection.getresponse()
+    resp.read()
+    self.assertEqual(resp.status, 200)
+    self.assertEqual(
+        resp.getheader("Access-Control-Allow-Origin"), "http://localhost:3000"
+    )
+
+    # Disallowed or duplicate Origin gets 403 without echoing ACAO.
+    bad_conn = http.client.HTTPConnection(
+        "127.0.0.1", self.server.server_port, timeout=20
+    )
+    self.addCleanup(bad_conn.close)
+    bad_conn.request(
+        "GET", "/v1/models", headers={"Origin": "https://evil.example"}
+    )
+    resp = bad_conn.getresponse()
+    resp.read()
+    self.assertEqual(resp.status, 403)
+    self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
+
+    raw = self._raw(
+        b"GET /v1/models HTTP/1.1\r\n"
+        b"Host: 127.0.0.1\r\n"
+        b"Origin: http://localhost\r\n"
+        b"Origin: https://evil.example\r\n\r\n"
+    )
+    self.assertStartsWith(raw, b"HTTP/1.1 403")
+    self.assertNotIn(b"Access-Control-Allow-Origin", raw)
+
+    # Without chat_port, wrong Content-Type, malformed JSON, and missing model
+    # return 400 (even when the body names an existing chat model).
+    solo = self._serve(None)
+    self.assertEqual(
+        self._ask(
+            "/v1/chat/completions",
+            json.dumps({"model": "mind", "messages": [_HI]}),
+            server=solo,
+        )[0],
+        400,
+    )
+    self.assertEqual(
+        self._ask(
+            "/v1/chat/completions",
+            "{bad",
+            {"Content-Type": "application/json"},
+            server=solo,
+        )[0],
+        400,
+    )
+    self.assertEqual(
+        self._ask("/v1/chat/completions", {"messages": [_HI]}, server=solo)[0],
+        400,
+    )
+    self.assertEqual(
+        self._ask(
+            "/v1/chat/completions",
+            {"model": "nope", "messages": [_HI]},
+            server=solo,
+        )[0],
+        404,
+    )
+
   def test_health(self):
     status, body = self._ask("/health", method="GET")
     self.assertEqual((status, json.loads(body)), (200, {"status": "ok"}))
@@ -503,9 +615,15 @@ class MediaServerTest(absltest.TestCase):
     )
     self.assertEndsWith(answer, form)
 
-    for body in ({"model": "chat"}, {"model": ["org/own"]}, "[1]", "{", "\xff"):
+    for body, expected in (
+        ({"model": "chat"}, 404),
+        ({"model": ["org/own"]}, 400),
+        ("[1]", 400),
+        ("{", 400),
+        ("\xff", 400),
+    ):
       status, _ = self._ask("/v1/chat/completions", body, server=server)
-      self.assertEqual(status, 404)
+      self.assertEqual(status, expected)
     self.assertEqual(
         self._ask(
             "/v1/audio/speech", {"model": "voice", "input": "Hi"}, server=server

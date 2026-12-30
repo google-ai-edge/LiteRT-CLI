@@ -146,8 +146,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
   protocol_version = "HTTP/1.1"
   server: Server
 
+  def _send_cors(self) -> None:
+    origins = self.headers.get_all("Origin") or []
+    if len(origins) == 1:
+      origin = origins[0]
+      if not any(ord(c) <= 0x20 or ord(c) == 0x7F for c in origin) and (
+          _is_local(_host_of(origin))
+      ):
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Vary", "Origin")
+
   def _send(self, status: int, content_type: str, body: bytes) -> None:
     self.send_response(status)
+    self._send_cors()
     self.send_header("Content-Type", content_type)
     self.send_header("Content-Length", str(len(body)))
     self.end_headers()
@@ -157,9 +168,26 @@ class _Handler(http.server.BaseHTTPRequestHandler):
   def _send_json(self, value: Any, status: int = 200) -> None:
     self._send(status, "application/json", json.dumps(value).encode())
 
-  def _fail(self, status: int, message: str) -> None:
+  def _fail(
+      self,
+      status: int,
+      message: str,
+      *,
+      code: str | None = None,
+      param: str | None = None,
+  ) -> None:
     kind = "invalid_request_error" if status < 500 else "server_error"
-    self._send_json({"error": {"message": message, "type": kind}}, status)
+    self._send_json(
+        {
+            "error": {
+                "message": message,
+                "type": kind,
+                "param": param,
+                "code": code,
+            }
+        },
+        status,
+    )
 
   def _handle(self) -> None:
     """Answers one request."""
@@ -174,6 +202,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       self.close_connection = True  # The rest of the request is not read.
       return
     path = self.path.partition("?")[0]
+    if self.command == "OPTIONS":
+      self.send_response(204)
+      self._send_cors()
+      self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+      self.send_header(
+          "Access-Control-Allow-Headers", "Authorization, Content-Type"
+      )
+      self.send_header("Content-Length", "0")
+      self.end_headers()
+      return
     if server := (
         self.server.servers and self.server.servers.get(self._model(body))
     ):
@@ -194,17 +232,24 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._fail(400, str(e))
       except runners.Error as e:
         self._fail(500, str(e))
+    elif (
+        path == "/v1/chat/completions"
+        and self.command == "POST"
+        and not self.server.chat_port
+    ):
+      self._reject_chat(body)
     elif path in _ROUTES:
       if self.command == "POST":
         self._answer(path, body)
-      elif self.command == "OPTIONS" and self.server.chat_port:
-        self._forward_chat(body)
       else:
         self._fail(405, "Use POST.")
     elif path == "/health" and self.command in ("GET", "HEAD"):
       self._send_json({"status": "ok"})
-    elif path == "/v1/models" and self.command == "GET":
+    elif path == "/v1/models" and self.command in ("GET", "HEAD"):
       self._list_models()
+    elif path.startswith("/v1/models/") and self.command in ("GET", "HEAD"):
+      model_id = urllib.parse.unquote(path.removeprefix("/v1/models/"))
+      self._retrieve_model(model_id)
     elif self.server.chat_port:
       self._forward_chat(body)
     else:
@@ -295,6 +340,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       event = next(events)  # A wrong request fails here.
       self.close_connection = True  # This is where the answer ends.
       self.send_response(200)
+      self._send_cors()
       self.send_header("Content-Type", "text/event-stream")
       self.send_header("Cache-Control", "no-cache")
       self.send_header("Connection", "close")
@@ -446,6 +492,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         )
       try:
         self.send_response(200)
+        self._send_cors()
         self.send_header("Content-Type", "audio/pcm")
         chunked = self.request_version != "HTTP/1.0"  # Which has no chunks.
         if chunked:
@@ -488,9 +535,33 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       images.append({"b64_json": base64.b64encode(image).decode("ascii")})
     self._send_json({"created": int(time.time()), "data": images})
 
-  def _list_models(self) -> None:
-    """Lists the models of all servers."""
-    models = []
+  def _reject_chat(self, body: bytes) -> None:
+    """Returns 400 for malformed/missing-model chat requests, else 404."""
+    if self.headers.get_content_type() != "application/json":
+      self._fail(400, "Send JSON with Content-Type: application/json.")
+      return
+    try:
+      payload = json.loads(body)
+    except ValueError as e:
+      self._fail(400, f"Malformed JSON body: {e}")
+      return
+    if not isinstance(payload, dict):
+      self._fail(400, "The body is not a JSON object.")
+      return
+    name = payload.get("model")
+    if not isinstance(name, str) or not name.strip():
+      self._fail(400, "model is missing.", param="model")
+      return
+    self._fail(
+        404,
+        f"No model {name!r} on this server for /v1/chat/completions.",
+        code="model_not_found",
+        param="model",
+    )
+
+  def _all_models(self) -> list[dict[str, Any]] | None:
+    """Returns the models of all servers, or None after sending 502."""
+    models: list[dict[str, Any]] = []
     if self.server.chat_port:
       connection = http.client.HTTPConnection(
           "127.0.0.1", self.server.chat_port
@@ -501,14 +572,35 @@ class _Handler(http.server.BaseHTTPRequestHandler):
           models = json.loads(connection.getresponse().read())["data"]
       except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
         self._fail(502, f"The chat server does not answer: {e}")
-        return
+        return None
       finally:
         connection.close()
     models += [
         {"id": name, "object": "model", "created": 0, "owned_by": "litert"}
         for name in (*self.server.media, *self.server.servers)
     ]
-    self._send_json({"object": "list", "data": models})
+    return models
+
+  def _list_models(self) -> None:
+    """Lists the models of all servers."""
+    models = self._all_models()
+    if models is not None:
+      self._send_json({"object": "list", "data": models})
+
+  def _retrieve_model(self, model_id: str) -> None:
+    """Returns one model by id, or 404 if not served here."""
+    models = self._all_models()
+    if models is None:
+      return
+    for model in models:
+      if model.get("id") == model_id:
+        self._send_json(model)
+        return
+    self._fail(
+        404,
+        f"No model {model_id!r} on this server.",
+        code="model_not_found",
+    )
 
   @contextlib.contextmanager
   def _chat_place(self) -> Iterator[None]:
@@ -551,8 +643,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return
       self.send_response_only(answer.status, answer.reason)
       for name, value in answer.getheaders():
-        if name.lower() not in _HOP_HEADERS:
+        if name.lower() not in _HOP_HEADERS and (
+            name.lower() != "access-control-allow-origin"
+        ):
           self.send_header(name, value)
+      self._send_cors()
       if answer.getheader("Content-Length") is None:
         self.send_header("Connection", "close")  # Marks the end.
         self.close_connection = True

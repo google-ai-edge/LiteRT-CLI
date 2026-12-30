@@ -100,6 +100,10 @@ def _message(message: Any, known: Collection[str]) -> dict[str, Any]:
   role = "system" if message["role"] == "developer" else message["role"]
   if role not in _ROLES:
     raise ValueError(f"There is no role {role!r}.")
+  if role == "tool":
+    call_id = message.get("tool_call_id")
+    if not isinstance(call_id, str) or not call_id.strip():
+      raise ValueError("A tool message needs a non-empty tool_call_id.")
   calls = message.get("tool_calls") or []
   if not isinstance(calls, list):
     raise ValueError("tool_calls has the wrong type.")
@@ -151,14 +155,56 @@ def request(
       raise ValueError(f"{name} must be true or false.")
   if result.get("max_completion_tokens", 1) < 1:
     raise ValueError("max_tokens must be at least 1.")
-  if result.get("tool_choice") == "none":
-    result.pop("tools", None)
-    del result["tool_choice"]
+  temp = result.get("temperature")
+  if temp is not None and not 0 <= temp <= 2:
+    raise ValueError("temperature must be between 0 and 2.")
+  top_p = result.get("top_p")
+  if top_p is not None and not 0 < top_p <= 1:
+    raise ValueError("top_p must be in (0, 1].")
+  if "stop" in result:
+    raw_stop = result["stop"]
+    if isinstance(raw_stop, str):
+      stops = [raw_stop] if raw_stop else []
+    elif isinstance(raw_stop, list) and all(
+        isinstance(s, str) for s in raw_stop
+    ):
+      stops = [s for s in raw_stop if s]
+    else:
+      raise ValueError("stop must be a string or list of strings.")
+    if stops:
+      result["stop"] = stops
+    else:
+      del result["stop"]
+  tool_names: set[str] = set()
   for tool in result.get("tools", ()):
     try:
-      tool["function"]["name"]  # pylint: disable=pointless-statement
+      name = tool["function"]["name"]
+      if not isinstance(name, str) or not name.strip():
+        raise TypeError("empty tool name")
+      tool_names.add(name)
     except (KeyError, TypeError) as e:
       raise ValueError("Each tool needs a function with a name.") from e
+  if "tool_choice" in result:
+    choice = result["tool_choice"]
+    if choice == "none":
+      result.pop("tools", None)
+      del result["tool_choice"]
+    elif choice == "auto":
+      pass
+    elif choice == "required":
+      if not tool_names:
+        raise ValueError("tool_choice='required' requires non-empty tools.")
+    elif (
+        isinstance(choice, dict)
+        and choice.get("type") == "function"
+        and isinstance(choice.get("function"), dict)
+        and isinstance(choice["function"].get("name"), str)
+    ):
+      wanted = choice["function"]["name"]
+      if wanted not in tool_names:
+        raise ValueError(f"Unknown tool {wanted!r} in tool_choice.")
+    else:
+      raise ValueError("tool_choice is wrong.")
   form = result.get("response_format")
   if form and form.get("type") != "json_object":
     schema = form.get("json_schema")
