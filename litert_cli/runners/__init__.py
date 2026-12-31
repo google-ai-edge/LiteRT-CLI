@@ -122,10 +122,15 @@ class ModelInfo:
       it takes the first one.
     settings: Names of further settings for loading the model, which come in
       `Settings.options`.
+    served_name: Optional default model ID to expose in `litert serve` for an
+      `EngineRunner` (for example, a short name like `"minicpm-o-5.5"` when
+      matching a local file path). Overridden by `--served-model-name`.
+      Not supported for `ServerRunner`.
   """
 
   apis: Mapping[str, Collection[str]]
   settings: Collection[str] = ()
+  served_name: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -332,6 +337,7 @@ class Match:
   name: str
   runner: Runner
   info: ModelInfo
+  model: str | None = None
 
 
 def check(info: ModelInfo, api: str, request: Mapping[str, Any]) -> None:

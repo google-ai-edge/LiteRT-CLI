@@ -401,6 +401,94 @@ class ServeTest(absltest.TestCase):
   def test_other_computers_can_connect_only_with_a_warning(self):
     self.assertIn("Warning: everyone", self._run("--host=0.0.0.0"))
 
+  def test_served_model_name_aliases_runner_model(self):
+    model_file = self._file("minicpm_o_5_5.litertlm")
+    chat_file = self._file("chat.litertlm")
+    info = runners.ModelInfo(
+        apis={runners.CHAT_COMPLETIONS: ()}, served_name="default-alias"
+    )
+    match = runners.Match("fake", mock.Mock(spec=runners.EngineRunner), info)
+    self.enterContext(
+        mock.patch.object(
+            runners,
+            "find",
+            side_effect=lambda m: match if m == model_file else None,
+        )
+    )
+    process = self.enterContext(
+        mock.patch.object(serve.runner_process, "Process")
+    )
+    server = self.enterContext(mock.patch.object(serve.media_server, "Server"))
+    self.enterContext(mock.patch.object(serve.signal, "signal"))
+    self.enterContext(
+        mock.patch.object(
+            serve, "_start_chat_server", return_value=mock.Mock(returncode=0)
+        )
+    )
+
+    # Default alias from ModelInfo.served_name is used when flag is omitted.
+    output = self._run(model_file)
+    self.assertIn("Models: default-alias", output)
+    process.assert_called_once_with(model_file, runners.Settings())
+    self.assertIn("default-alias", server.call_args.args[2])
+
+    # Explicit --served-model-name overrides ModelInfo.served_name and works
+    # alongside chat models by consuming aliases for runner models only.
+    process.reset_mock()
+    server.reset_mock()
+    output = self._run(
+        chat_file, model_file, "--served-model-name=minicpm-o-5.5"
+    )
+    self.assertIn("Models: chat, minicpm-o-5.5", output)
+    process.assert_called_once_with(model_file, runners.Settings())
+    self.assertIn("minicpm-o-5.5", server.call_args.args[2])
+
+  def test_served_model_name_validation_and_server_runner_rejection(self):
+    self.assertIn(
+        "supported for runner models only",
+        self._run("--served-model-name=foo", code=2),
+    )
+    self.assertIn(
+        "must not be empty",
+        self._run("a", "--served-model-name=   ", code=2),
+    )
+    self.assertIn(
+        "supported for runner models only",
+        self._run(
+            self._file("small.litertlm"), "--served-model-name=foo", code=2
+        ),
+    )
+
+    runner_a = self._file("a.litertlm")
+    runner_b = self._file("b.litertlm")
+    engine_match = runners.Match(
+        "eng",
+        mock.Mock(spec=runners.EngineRunner),
+        runners.ModelInfo(apis={runners.CHAT_COMPLETIONS: ()}),
+    )
+    server_match = runners.Match(
+        "srv",
+        mock.Mock(spec=runners.ServerRunner),
+        runners.ModelInfo(apis={runners.CHAT_COMPLETIONS: ()}),
+    )
+    with mock.patch.object(
+        runners,
+        "find",
+        side_effect=lambda m: (
+            engine_match
+            if m == runner_a
+            else (server_match if m == runner_b else None)
+        ),
+    ):
+      self.assertIn(
+          "once per runner MODEL",
+          self._run(runner_a, runner_b, "--served-model-name=only-one", code=2),
+      )
+      self.assertIn(
+          "Cannot alias ServerRunner",
+          self._run(runner_b, "--served-model-name=bad-alias", code=2),
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

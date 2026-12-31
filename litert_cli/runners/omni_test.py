@@ -53,6 +53,8 @@ while read -r line; do
     *'"generate_audio": true'*'"system"'*|*'"system"'*'"generate_audio": true'*)
       echo '@@ {"id": 1, "text": "Hello"}'
       echo '@@ {"id": 1, "audio": "AAAAAAAAAAA=", "sample_rate": 24000}' ;;
+    *'"generate_audio": false'*)
+      echo '@@ {"id": 1, "text": "Text reply"}' ;;
     *audio_file*)
       echo '@@ {"id": 1, "text": " Hello"}'
       echo '@@ {"id": 1, "text": " there."}' ;;
@@ -266,6 +268,7 @@ class OmniTest(absltest.TestCase):
       self,
       sections: list[tuple[int, str | None]],
       model_oneof: str | None = None,
+      custom_type_url: str = "",
   ) -> mock.MagicMock:
     """Returns a fake `litert_lm_builder.litertlm_peek` module."""
     peek = mock.MagicMock()
@@ -274,6 +277,7 @@ class OmniTest(absltest.TestCase):
     if model_oneof is not None:
       meta = peek.any2any_metadata_pb2.Any2AnyMetadata.return_value
       meta.any2any_model_type.WhichOneof.return_value = model_oneof
+      meta.any2any_model_type.custom_model.type_url = custom_type_url
     else:
       peek.any2any_metadata_pb2 = None
     sec_objs = []
@@ -318,7 +322,7 @@ class OmniTest(absltest.TestCase):
           [runners.CHAT_COMPLETIONS],
       )
       chat_fields = match.info.apis[runners.CHAT_COMPLETIONS]
-      for f in ("modalities", "audio", "image_url", "input_audio"):
+      for f in ("modalities", "audio", "image_url", "input_audio", "tools"):
         self.assertIn(f, chat_fields)
 
       engine = match.runner.load(str(bundle), runners.Settings("cpu"))
@@ -367,6 +371,137 @@ class OmniTest(absltest.TestCase):
     self.assertEqual(sent["max_tokens"], 32)
     self.assertIn("--model_name=minicpm-o", self._logged()[0])
 
+  def test_any2any_custom_model_detection_and_multiturn_chat(self):
+    bundle = self.dir / "minicpm_o_5_5.litertlm"
+    bundle.write_bytes(_DUMMY_LITERTLM_HEADER)
+    peek = self._fake_peek_module(
+        [
+            (13, None),
+            (3, "tf_lite_vision_encoder"),
+            (3, "tf_lite_audio_encoder"),
+            (3, "tf_lite_tts_projector"),
+            (3, "tf_lite_tts_decoder"),
+            (3, "tf_lite_audio_vocoder"),
+        ],
+        model_oneof="custom_model",
+        custom_type_url="type.googleapis.com/litert.lm.proto.MiniCpmO5_5",
+    )
+    with mock.patch.dict(
+        sys.modules, {"litert_lm_builder.litertlm_peek": peek}
+    ):
+      match = runners.find(str(bundle))
+      self.assertIsNotNone(match)
+      chat_fields = match.info.apis[runners.CHAT_COMPLETIONS]
+      for field in ("tools", "tool_choice", "modalities", "audio"):
+        self.assertIn(field, chat_fields)
+      engine = match.runner.load(str(bundle), runners.Settings("cpu"))
+      self.addCleanup(engine.close)
+
+    self.assertIn("--model_name=minicpm-o-5.5", self._logged()[0])
+
+    req = {
+        "messages": [
+            {"role": "system", "content": "Be helpful."},
+            {"role": "user", "content": "Check hours"},
+            {
+                "role": "assistant",
+                "content": "Checking hours now.",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_hours", "arguments": "{}"},
+                }],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "09:00-18:00",
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": ""},
+                    {"type": "text", "text": "Summarize with voice"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,iVBORw=="},
+                    },
+                    {
+                        "type": "input_audio",
+                        "input_audio": {"data": "UklGRg==", "format": "wav"},
+                    },
+                ],
+            },
+        ],
+        "tools": [{"type": "function", "function": {"name": "get_hours"}}],
+        "tool_choice": {
+            "type": "function",
+            "function": {"name": "get_hours"},
+        },
+        "modalities": ["text", "audio"],
+        "audio": {"format": "wav", "voice": "af_heart"},
+    }
+    pieces = list(engine.chat_completions(req))
+    self.assertEqual(pieces[0], {"content": "Hello"})
+    self.assertEqual(pieces[1]["sample_rate"], 24000)
+    self.assertEqual(pieces[-1], {"finish_reason": "stop"})
+    sent = json.loads(self._logged()[-1])
+    self.assertIn("Be helpful.", sent["system"])
+    self.assertIn("Available tools (JSON schema):", sent["system"])
+    self.assertIn("get_hours", sent["system"])
+    self.assertIn("You must call the tool `get_hours`.", sent["system"])
+    self.assertEqual(sent["text"], "Summarize with voice")
+    self.assertEqual(sent["image"], "iVBORw==")
+    self.assertEqual(sent["audio_file"], "UklGRg==")
+    self.assertTrue(sent["generate_audio"])
+    self.assertLen(sent["messages"], 4)
+    self.assertIn("Checking hours now.", sent["messages"][1]["content"])
+    self.assertIn('"get_hours"', sent["messages"][1]["content"])
+    self.assertEqual(sent["messages"][2]["role"], "tool")
+
+    # tool_choice="none" omits tool declarations from the system prompt.
+    no_tools_payload = omni._chat_to_stdio({  # pylint: disable=protected-access
+        "messages": [{"role": "user", "content": "Hi"}],
+        "tools": [{"type": "function", "function": {"name": "get_hours"}}],
+        "tool_choice": "none",
+    })
+    self.assertNotIn("system", no_tools_payload)
+
+    # PCM16 input_audio accepts a positive int sample_rate and rejects invalid
+    # values with ValueError (not TypeError).
+    pcm_payload = omni._chat_to_stdio({  # pylint: disable=protected-access
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "input_audio",
+                "input_audio": {
+                    "data": "AAAA",
+                    "format": "pcm16",
+                    "sample_rate": 16000,
+                },
+            }],
+        }]
+    })
+    self.assertEqual(pcm_payload["audio"], "AAAA")
+    self.assertEqual(pcm_payload["sample_rate"], 16000)
+
+    for bad_rate in (True, 0, -16000, "16000", [16000]):
+      with self.subTest(bad_rate=bad_rate):
+        with self.assertRaisesRegex(ValueError, "sample_rate"):
+          omni._chat_to_stdio({  # pylint: disable=protected-access
+              "messages": [{
+                  "role": "user",
+                  "content": [{
+                      "type": "input_audio",
+                      "input_audio": {
+                          "data": "AAAA",
+                          "format": "pcm16",
+                          "sample_rate": bad_rate,
+                      },
+                  }],
+              }]
+          })
+
   def test_any2any_incomplete_tts_bundle_is_chat_only(self):
     bundle = self.dir / "partial_omni.litertlm"
     bundle.write_bytes(_DUMMY_LITERTLM_HEADER)
@@ -393,7 +528,7 @@ class OmniTest(absltest.TestCase):
           self.assertNotIn("modalities", chat_fields)
           self.assertNotIn("audio", chat_fields)
 
-  def test_any2any_chat_rejects_unsupported_multiturn_and_duplicate_media(self):
+  def test_any2any_chat_rejects_invalid_requests_and_duplicate_media(self):
     bundle = self.dir / "custom_omni.litertlm"
     bundle.write_bytes(_DUMMY_LITERTLM_HEADER)
     peek = self._fake_peek_module(
@@ -414,15 +549,9 @@ class OmniTest(absltest.TestCase):
       engine = self._load(str(bundle))
     for label, req, msg in (
         (
-            "assistant_turn",
-            {
-                "messages": [
-                    {"role": "user", "content": "Hi"},
-                    {"role": "assistant", "content": "Hello"},
-                    {"role": "user", "content": "Again"},
-                ]
-            },
-            "single-turn user messages",
+            "system_only",
+            {"messages": [{"role": "system", "content": "Only system"}]},
+            "At least one non-system message",
         ),
         (
             "two_images",
@@ -565,7 +694,7 @@ class OmniTest(absltest.TestCase):
     self.assertEqual(match.name, "omni")
     self.assertEqual(list(match.info.apis), [runners.CHAT_COMPLETIONS])
     chat_fields = match.info.apis[runners.CHAT_COMPLETIONS]
-    for f in ("modalities", "audio", "image_url", "input_audio"):
+    for f in ("modalities", "audio", "image_url", "input_audio", "tools"):
       self.assertIn(f, chat_fields)
     engine = match.runner.load(str(full_bundle), runners.Settings("cpu"))
     self.addCleanup(engine.close)
@@ -606,7 +735,6 @@ class OmniTest(absltest.TestCase):
         ):
           self.assertIsNone(runners.find(str(bad)))
     peek.read_litertlm_header.assert_not_called()
-
 
 if __name__ == "__main__":
   absltest.main()

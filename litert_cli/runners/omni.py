@@ -23,7 +23,7 @@ to be replaced.
 from __future__ import annotations
 
 import base64
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 import dataclasses
 import datetime
 import importlib
@@ -55,6 +55,8 @@ _ANY2ANY_BASE_CHAT_FIELDS = (
     "seed",
     "voice",
     "language",
+    "tools",
+    "tool_choice",
 )
 _ANY2ANY_TTS_SECTIONS = frozenset((
     "tf_lite_tts_projector",
@@ -64,6 +66,9 @@ _ANY2ANY_TTS_SECTIONS = frozenset((
 _ANY2ANY_MODEL_NAMES = {
     "minicpm_o": "minicpm-o",
     "qwen_omni": "qwen-omni",
+}
+_ANY2ANY_CUSTOM_TYPE_NAMES = {
+    "MiniCpmO5_5": "minicpm-o-5.5",
 }
 _MAX_METADATA_PROTO_BYTES = 1024 * 1024
 _PLAIN_VOICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -259,6 +264,12 @@ def _any2any_program_name(
     meta = pb_mod.Any2AnyMetadata()
     meta.ParseFromString(raw)
     which = meta.any2any_model_type.WhichOneof("model_type")
+    if which == "custom_model":
+      type_url = str(
+          getattr(meta.any2any_model_type.custom_model, "type_url", "")
+      )
+      type_name = type_url.rsplit(".", 1)[-1].rsplit("/", 1)[-1]
+      return _ANY2ANY_CUSTOM_TYPE_NAMES.get(type_name)
   except Exception:  # pylint: disable=broad-exception-caught
     return None
   return _ANY2ANY_MODEL_NAMES.get(which)
@@ -371,13 +382,40 @@ def _extract_data_url_b64(url: str) -> str:
   raise ValueError("image_url must be a base64 data: URL.")
 
 
+def _message_text(content: Any) -> str:
+  """Extracts plain text from a string or multimodal message content list."""
+  if isinstance(content, str):
+    return content
+  if isinstance(content, list):
+    return "\n".join(
+        p["text"] for p in content if p.get("type") == "text" and p.get("text")
+    )
+  return ""
+
+
+def _format_tools_prompt(
+    tools: Sequence[Mapping[str, Any]], tool_choice: Any
+) -> str:
+  """Formats OpenAI `tools` and `tool_choice` into a system instruction."""
+  lines = [
+      "Available tools (JSON schema):",
+      json.dumps(list(tools), ensure_ascii=False),
+  ]
+  if tool_choice == "required":
+    lines.append("You must call one of the available tools.")
+  elif isinstance(tool_choice, Mapping):
+    fn = tool_choice.get("function")
+    if isinstance(fn, Mapping) and fn.get("name"):
+      lines.append(f"You must call the tool `{fn['name']}`.")
+  return "\n".join(lines)
+
+
 def _chat_to_stdio(request: Mapping[str, Any]) -> dict[str, Any]:
   """Translates an OpenAI `chat_completions` request to `omni_stdio` JSON."""
   payload: dict[str, Any] = {}
   messages = request.get("messages") or []
   system_parts: list[str] = []
-  text_parts: list[str] = []
-  user_turns = 0
+  non_system: list[Mapping[str, Any]] = []
   for msg in messages:
     role = msg.get("role", "")
     content = msg.get("content")
@@ -387,55 +425,79 @@ def _chat_to_stdio(request: Mapping[str, Any]) -> dict[str, Any]:
       if content:
         system_parts.append(content)
       continue
-    if role != "user":
-      raise ValueError(
-          "litert-omni-stdio only supports single-turn user messages (plus an"
-          " optional system message)."
-      )
-    user_turns += 1
-    if user_turns > 1:
-      raise ValueError(
-          "litert-omni-stdio only supports single-turn user messages (plus an"
-          " optional system message)."
-      )
-    if isinstance(content, str):
-      if content:
-        text_parts.append(content)
-      continue
-    if isinstance(content, list):
-      for part in content:
-        ptype = part.get("type")
-        if ptype == "text":
-          if part.get("text"):
-            text_parts.append(part["text"])
-        elif ptype == "image_url":
-          if "image" in payload:
-            raise ValueError(
-                "litert-omni-stdio supports at most one image_url per request."
-            )
-          img_val = part.get("image_url")
-          url = img_val.get("url") if isinstance(img_val, dict) else img_val
-          if not isinstance(url, str) or not url:
-            raise ValueError("image_url part needs a url string.")
-          payload["image"] = _extract_data_url_b64(url)
-        elif ptype == "input_audio":
-          if "audio" in payload or "audio_file" in payload:
-            raise ValueError(
-                "litert-omni-stdio supports at most one input_audio per"
-                " request."
-            )
-          audio_val = part.get("input_audio")
-          if not isinstance(audio_val, dict) or not isinstance(
-              audio_val.get("data"), str
-          ):
-            raise ValueError("input_audio part needs a data string.")
-          fmt = str(audio_val.get("format") or "wav").lower()
-          if fmt in ("pcm", "pcm16"):
-            payload["audio"] = audio_val["data"]
-          else:
-            payload["audio_file"] = audio_val["data"]
+    non_system.append(msg)
+
+  if not non_system:
+    raise ValueError("At least one non-system message is required.")
+
+  if len(non_system) > 1:
+    # Forward normalized text-only history so `omni_stdio` replays prior turns
+    # via `ExtractSystemAndHistoryFromMessages` without duplicating base64.
+    history_messages: list[dict[str, str]] = []
+    for msg in non_system:
+      role = str(msg.get("role", ""))
+      parts: list[str] = []
+      text = _message_text(msg.get("content"))
+      if text:
+        parts.append(text)
+      if msg.get("tool_calls"):
+        parts.append(json.dumps(msg["tool_calls"]))
+      history_messages.append({"role": role, "content": "\n".join(parts)})
+    payload["messages"] = history_messages
+
+  final_msg = non_system[-1]
+  final_content = final_msg.get("content")
+  text_parts: list[str] = []
+  if isinstance(final_content, str):
+    if final_content:
+      text_parts.append(final_content)
+  elif isinstance(final_content, list):
+    for part in final_content:
+      ptype = part.get("type")
+      if ptype == "text":
+        if part.get("text"):
+          text_parts.append(part["text"])
+      elif ptype == "image_url":
+        if "image" in payload:
+          raise ValueError(
+              "litert-omni-stdio supports at most one image_url per request."
+          )
+        img_val = part.get("image_url")
+        url = img_val.get("url") if isinstance(img_val, dict) else img_val
+        if not isinstance(url, str) or not url:
+          raise ValueError("image_url part needs a url string.")
+        payload["image"] = _extract_data_url_b64(url)
+      elif ptype == "input_audio":
+        if "audio" in payload or "audio_file" in payload:
+          raise ValueError(
+              "litert-omni-stdio supports at most one input_audio per request."
+          )
+        audio_val = part.get("input_audio")
+        if not isinstance(audio_val, dict) or not isinstance(
+            audio_val.get("data"), str
+        ):
+          raise ValueError("input_audio part needs a data string.")
+        raw_fmt = audio_val.get("format")
+        if raw_fmt is not None and not isinstance(raw_fmt, str):
+          raise ValueError("input_audio.format must be text.")
+        fmt = (raw_fmt or "wav").lower()
+        if fmt in ("pcm", "pcm16"):
+          payload["audio"] = audio_val["data"]
+          if (rate := audio_val.get("sample_rate")) is not None:
+            if isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0:
+              raise ValueError(
+                  "input_audio.sample_rate must be a positive integer."
+              )
+            payload["sample_rate"] = rate
         else:
-          raise ValueError(f"Unsupported content part type: {ptype!r}.")
+          payload["audio_file"] = audio_val["data"]
+      else:
+        raise ValueError(f"Unsupported content part type: {ptype!r}.")
+
+  tools = request.get("tools")
+  tool_choice = request.get("tool_choice")
+  if tools and tool_choice != "none":
+    system_parts.append(_format_tools_prompt(tools, tool_choice))
   if system_parts:
     payload["system"] = "\n".join(system_parts)
   if text_parts:

@@ -231,7 +231,7 @@ def _serve_media(
           name, match.runner, own
       )
     else:
-      processes[name] = runner_process.Process(name, own)
+      processes[name] = runner_process.Process(match.model or name, own)
       models[name] = media_server.Media(match.info, processes[name])
   chat = None
   # So that the processes end as well when this one is stopped.
@@ -387,6 +387,58 @@ def prepare_model(reference: str, *, targets: Collection[str] = ()) -> str:
   )
 
 
+def _resolve_models(
+    models: Sequence[str], served_model_name: Sequence[str]
+) -> tuple[dict[str, runners.Match], list[str]]:
+  """Splits `models` into aliased runner matches and chat models."""
+  if any(not n.strip() for n in served_model_name):
+    raise click.UsageError("--served-model-name must not be empty.")
+  matched_runners: list[tuple[str, runners.Match]] = []
+  chat_models: list[str] = []
+  for raw in models:
+    if match := runners.find(raw):
+      matched_runners.append((raw, match))
+      continue
+    resolved = resolve_catalog_ref(raw)
+    if resolved != raw and (match := runners.find(resolved)):
+      matched_runners.append((resolved, match))
+    else:
+      chat_models.append(resolved)
+
+  if served_model_name:
+    if not matched_runners:
+      raise click.UsageError(
+          "--served-model-name is supported for runner models only; for"
+          " .litertlm files use `litert lm import FILE NAME`."
+      )
+    if len(served_model_name) != len(matched_runners):
+      raise click.UsageError(
+          "--served-model-name must be given once per runner MODEL"
+          f" (got {len(served_model_name)} for {len(matched_runners)})."
+      )
+
+  media: dict[str, runners.Match] = {}
+  for idx, (target, match) in enumerate(matched_runners):
+    override = served_model_name[idx].strip() if served_model_name else None
+    served_name = override or match.info.served_name or target
+    if served_name != target and isinstance(match.runner, runners.ServerRunner):
+      raise click.UsageError(
+          f"Cannot alias ServerRunner model '{target}' as '{served_name}';"
+          " server runners require requests to use their original model name."
+      )
+    if served_name in media:
+      raise click.UsageError(
+          f"{served_name} is the name of two models. Give the file another"
+          " name."
+      )
+    media[served_name] = (
+        dataclasses.replace(match, model=target)
+        if served_name != target
+        else match
+    )
+  return media, chat_models
+
+
 @click.command("serve")
 @click.argument("models", nargs=-1, metavar="[MODEL]...")
 @click.option(
@@ -432,6 +484,15 @@ def prepare_model(reference: str, *, targets: Collection[str] = ()) -> str:
         " $LITERT_API_KEY)."
     ),
 )
+@click.option(
+    "--served-model-name",
+    multiple=True,
+    metavar="NAME",
+    help=(
+        "Model name to expose in the OpenAI API for each runner MODEL (in"
+        " order)."
+    ),
+)
 def serve_cmd(
     models: tuple[str, ...],
     host: str,
@@ -440,6 +501,7 @@ def serve_cmd(
     accelerator: str | None,
     model_params: tuple[str, ...],
     api_key: str | None,
+    served_model_name: tuple[str, ...],
 ) -> None:
   """Serves models with an OpenAI-compatible API.
 
@@ -462,17 +524,7 @@ def serve_cmd(
     $ litert serve litert-community/whisper-tiny litert-community/Kokoro-82M
   """
   _check_address(host, port)
-  media = {}
-  chat_models = []
-  for raw in models:
-    if match := runners.find(raw):
-      media[raw] = match
-      continue
-    resolved = resolve_catalog_ref(raw)
-    if resolved != raw and (match := runners.find(resolved)):
-      media[resolved] = match
-    else:
-      chat_models.append(resolved)
+  media, chat_models = _resolve_models(models, served_model_name)
   options = _load_options(model_params, media)
   has_chat = bool(chat_models) or not media
   if has_chat:
