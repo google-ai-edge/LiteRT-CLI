@@ -39,6 +39,7 @@ _ROUTES = {
     'import': ('litert_cli.commands.import', 'import_cmd'),
     'list': ('litert_cli.commands.list', 'list_cmd'),
     'lm': ('litert_cli.commands.lm', 'lm_cmd'),
+    'plugin': ('litert_cli.commands.plugin', 'plugin_cmd'),
     'quantize': ('litert_cli.commands.quantize', 'quantize_cmd'),
     'run': ('litert_cli.commands.run.cli', 'run_cmd'),
     'serve': ('litert_cli.commands.serve', 'serve_cmd'),

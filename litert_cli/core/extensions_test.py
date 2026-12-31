@@ -41,6 +41,7 @@ _BUILTIN = [
     "import",
     "list",
     "lm",
+    "plugin",
     "quantize",
     "run",
     "serve",

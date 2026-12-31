@@ -54,6 +54,7 @@ class LitertTest(parameterized.TestCase):
             'import',
             'list',
             'lm',
+            'plugin',
             'quantize',
             'run',
             'serve',
