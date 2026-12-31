@@ -26,12 +26,15 @@ import base64
 from collections.abc import Iterator, Mapping
 import dataclasses
 import datetime
+import importlib
+import io
 import json
 import os
 import pathlib
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -45,87 +48,97 @@ from litert_cli.core import models
 _PROGRAM = "litert-omni-stdio"
 _PROGRAM_ENV = "LITERT_OMNI_PROGRAM"
 _MARK = "@@ "  # Lines of the program that are answers.
+_ANY2ANY_BASE_CHAT_FIELDS = (
+    "max_completion_tokens",
+    "temperature",
+    "top_p",
+    "seed",
+    "voice",
+    "language",
+)
+_ANY2ANY_TTS_SECTIONS = frozenset((
+    "tf_lite_tts_projector",
+    "tf_lite_tts_decoder",
+    "tf_lite_audio_vocoder",
+))
+_ANY2ANY_MODEL_NAMES = {
+    "minicpm_o": "minicpm-o",
+    "qwen_omni": "qwen-omni",
+}
+_MAX_METADATA_PROTO_BYTES = 1024 * 1024
+_PLAIN_VOICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
 @dataclasses.dataclass(frozen=True)
 class _Model:
   """A model that the program knows, and where its file is."""
 
-  api: str
-  program_name: str
+  apis: tuple[tuple[str, tuple[str, ...]], ...]
+  program_name: str | None
   repo: str
   revision: str
   file: str
-  fields: tuple[str, ...]  # What a request may set.
   languages: tuple[str, ...] = ()  # If it only knows these and has no choice.
 
 
 _MODELS = (
     _Model(
-        runners.AUDIO_TRANSCRIPTIONS,
+        ((runners.AUDIO_TRANSCRIPTIONS, ("language",)),),
         "whisper-tiny",
         "litert-community/whisper-tiny",
         "9d0bc311c487b282cd37dc846a0a75624e0bcd74",
         "whisper_tiny_30s_i8.litertlm",
-        ("language",),
     ),
     _Model(
-        runners.AUDIO_TRANSCRIPTIONS,
+        ((runners.AUDIO_TRANSCRIPTIONS, ("language",)),),
         "moonshine-tiny",
         "litert-community/moonshine-tiny",
         "152d4b5527c532b79cf264a6cf414b7a07978c0b",
         "moonshine_tiny_5s_i8.litertlm",
-        ("language",),
         languages=("en",),
     ),
     _Model(
-        runners.AUDIO_TRANSCRIPTIONS,
+        ((runners.AUDIO_TRANSCRIPTIONS, ("language",)),),
         "parakeet-ctc-0.6b",
         "litert-community/parakeet-ctc-0.6b",
         "f10b4adb8ecac38207c2391b5c961aaa4e4d3ea3",
         "parakeet_ctc_0.6b_5s_i8.litertlm",
-        ("language",),
         languages=("en",),
     ),
     _Model(
-        runners.AUDIO_TRANSCRIPTIONS,
+        ((runners.AUDIO_TRANSCRIPTIONS, ()),),  # Finds out the language itself.
         "parakeet-tdt-0.6b-v3",
         "litert-community/parakeet-tdt-0.6b-v3",
         "d4eae169c98e8e74706426bf2f81c5402fdf2ae6",
         "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
-        (),  # It finds out the language itself.
     ),
     _Model(
-        runners.AUDIO_TRANSCRIPTIONS,
+        ((runners.AUDIO_TRANSCRIPTIONS, ()),),  # Finds out the language itself.
         "qwen3-asr-0.6b",
         "litert-community/Qwen3-ASR-0.6B",
         "5028edc410addd0f9cf0b35a58a38aeb8bea4604",
         "qwen3_asr_0.6b_5s_i8.litertlm",
-        (),  # It finds out the language itself.
     ),
     _Model(
-        runners.AUDIO_SPEECH,
+        ((runners.AUDIO_SPEECH, ("voice", "language")),),
         "kokoro",
         "litert-community/Kokoro-82M",
         "8129e71b215716f408fc459ffc4b39cb98c9b8e0",
         "kokoro_int8_fp16.litertlm",
-        ("voice", "language"),
     ),
     _Model(
-        runners.AUDIO_SPEECH,
+        ((runners.AUDIO_SPEECH, ("language",)),),
         "qwen3-tts",
         "litert-community/Qwen3-TTS-12Hz-0.6B-Base",
         "074f4d9640011bf2084be8cc87db6f5433d3f859",
         "qwen3_tts_int8_v2.litertlm",
-        ("language",),
     ),
     _Model(
-        runners.IMAGES_GENERATIONS,
+        ((runners.IMAGES_GENERATIONS, ("size", "steps", "seed")),),
         "bonsai-flux2",
         "litert-community/Bonsai-Image-ternary-4B",
         "06b2190f95c434cfcfb675d5aa2b651301015dbe",
         "bonsai-flux2-4b.litertlm",
-        ("size", "steps", "seed"),
     ),
 )
 
@@ -228,6 +241,231 @@ def _numbers(request: Mapping[str, Any]) -> dict[str, int]:
   return found
 
 
+def _any2any_program_name(
+    path: pathlib.Path, section: Any, peek: Any
+) -> str | None:
+  """Extracts the registered Omni model name from `Any2AnyMetadataProto`."""
+  pb_mod = getattr(peek, "any2any_metadata_pb2", None)
+  if pb_mod is None:
+    return None
+  try:
+    begin = int(section.BeginOffset())
+    end = int(section.EndOffset())
+    if begin < 0 or end < begin or end - begin > _MAX_METADATA_PROTO_BYTES:
+      return None
+    with path.open("rb") as f:
+      f.seek(begin)
+      raw = f.read(end - begin)
+    meta = pb_mod.Any2AnyMetadata()
+    meta.ParseFromString(raw)
+    which = meta.any2any_model_type.WhichOneof("model_type")
+  except Exception:  # pylint: disable=broad-exception-caught
+    return None
+  return _ANY2ANY_MODEL_NAMES.get(which)
+
+
+def _import_litertlm_peek() -> Any:
+  """Imports `litertlm_peek` from OSS or Google3 layout, or returns None."""
+  for name in (
+      "litert_lm_builder.litertlm_peek",
+      "google3.third_party.odml.litert_lm.python.litert_lm_builder.litertlm_peek",
+  ):
+    try:
+      return importlib.import_module(name)
+    except ImportError:
+      continue
+  return None
+
+
+def _has_bounded_litertlm_header(path: pathlib.Path) -> bool:
+  """Verifies `LITERTLM` magic and a bounded header size before peeking."""
+  try:
+    with path.open("rb") as f:
+      prefix = f.read(32)
+  except OSError:
+    return False
+  if len(prefix) < 32 or prefix[:8] != b"LITERTLM":
+    return False
+  header_end = struct.unpack_from("<Q", prefix, 24)[0]
+  return 32 <= header_end <= 32 + _MAX_METADATA_PROTO_BYTES
+
+
+def _inspect_litertlm_header(
+    path: pathlib.Path,
+) -> tuple[bool, set[str], str | None] | None:
+  """Returns `(is_any2any, model_types, program_name)` via `litertlm_peek`."""
+  if not _has_bounded_litertlm_header(path):
+    return None
+  peek = _import_litertlm_peek()
+  if peek is None:
+    return None
+  try:
+    sections = peek.read_litertlm_header(
+        str(path), io.StringIO()
+    ).SectionMetadata()
+    if sections is None:
+      return None
+    section_types = getattr(
+        getattr(peek, "schema", None), "AnySectionDataType", None
+    )
+    any2any_type = getattr(section_types, "Any2AnyMetadataProto", None)
+    tflite_type = getattr(section_types, "TFLiteModel", None)
+    is_any2any = False
+    any2any_section = None
+    model_types: set[str] = set()
+    for i in range(sections.ObjectsLength()):
+      section = sections.Objects(i)
+      if section is None:
+        continue
+      data_type = section.DataType()
+      if any2any_type is not None and data_type == any2any_type:
+        is_any2any = True
+        any2any_section = section
+      if tflite_type is None or data_type == tflite_type:
+        model_type = peek.get_model_type(section)
+        if model_type:
+          model_types.add(str(model_type).lower())
+  except Exception:  # pylint: disable=broad-exception-caught
+    return None
+  program_name = (
+      _any2any_program_name(path, any2any_section, peek)
+      if any2any_section is not None
+      else None
+  )
+  return is_any2any, model_types, program_name
+
+
+def _any2any_model_for_path(path: pathlib.Path) -> _Model | None:
+  """Returns a dynamic `_Model` if `path` is a local Any2Any `.litertlm`."""
+  if path.suffix.lower() != ".litertlm" or not path.is_file():
+    return None
+  inspected = _inspect_litertlm_header(path)
+  if inspected is None:
+    return None
+  is_any2any, model_types, program_name = inspected
+  if not is_any2any:
+    return None
+  has_tts = _ANY2ANY_TTS_SECTIONS.issubset(model_types)
+  has_vision = "tf_lite_vision_encoder" in model_types
+  has_audio_in = "tf_lite_audio_encoder" in model_types
+  chat_fields = list(_ANY2ANY_BASE_CHAT_FIELDS)
+  if has_vision:
+    chat_fields.append("image_url")
+  if has_audio_in:
+    chat_fields.append("input_audio")
+  if has_tts:
+    chat_fields.extend(("modalities", "audio"))
+  return _Model(
+      apis=((runners.CHAT_COMPLETIONS, tuple(chat_fields)),),
+      program_name=program_name,
+      repo=str(path),
+      revision="",
+      file=path.name,
+  )
+
+
+def _extract_data_url_b64(url: str) -> str:
+  """Extracts raw base64 bytes from a `data:...;base64,...` URL."""
+  if url.startswith("data:") and ";base64," in url:
+    return url.split(";base64,", 1)[1]
+  raise ValueError("image_url must be a base64 data: URL.")
+
+
+def _chat_to_stdio(request: Mapping[str, Any]) -> dict[str, Any]:
+  """Translates an OpenAI `chat_completions` request to `omni_stdio` JSON."""
+  payload: dict[str, Any] = {}
+  messages = request.get("messages") or []
+  system_parts: list[str] = []
+  text_parts: list[str] = []
+  user_turns = 0
+  for msg in messages:
+    role = msg.get("role", "")
+    content = msg.get("content")
+    if role == "system":
+      if not isinstance(content, str):
+        raise ValueError("system message content must be text.")
+      if content:
+        system_parts.append(content)
+      continue
+    if role != "user":
+      raise ValueError(
+          "litert-omni-stdio only supports single-turn user messages (plus an"
+          " optional system message)."
+      )
+    user_turns += 1
+    if user_turns > 1:
+      raise ValueError(
+          "litert-omni-stdio only supports single-turn user messages (plus an"
+          " optional system message)."
+      )
+    if isinstance(content, str):
+      if content:
+        text_parts.append(content)
+      continue
+    if isinstance(content, list):
+      for part in content:
+        ptype = part.get("type")
+        if ptype == "text":
+          if part.get("text"):
+            text_parts.append(part["text"])
+        elif ptype == "image_url":
+          if "image" in payload:
+            raise ValueError(
+                "litert-omni-stdio supports at most one image_url per request."
+            )
+          img_val = part.get("image_url")
+          url = img_val.get("url") if isinstance(img_val, dict) else img_val
+          if not isinstance(url, str) or not url:
+            raise ValueError("image_url part needs a url string.")
+          payload["image"] = _extract_data_url_b64(url)
+        elif ptype == "input_audio":
+          if "audio" in payload or "audio_file" in payload:
+            raise ValueError(
+                "litert-omni-stdio supports at most one input_audio per"
+                " request."
+            )
+          audio_val = part.get("input_audio")
+          if not isinstance(audio_val, dict) or not isinstance(
+              audio_val.get("data"), str
+          ):
+            raise ValueError("input_audio part needs a data string.")
+          fmt = str(audio_val.get("format") or "wav").lower()
+          if fmt in ("pcm", "pcm16"):
+            payload["audio"] = audio_val["data"]
+          else:
+            payload["audio_file"] = audio_val["data"]
+        else:
+          raise ValueError(f"Unsupported content part type: {ptype!r}.")
+  if system_parts:
+    payload["system"] = "\n".join(system_parts)
+  if text_parts:
+    payload["text"] = "\n".join(text_parts)
+  modalities = request.get("modalities") or ()
+  audio_cfg = request.get("audio")
+  generate_audio = "audio" in modalities
+  if audio_cfg is not None and not generate_audio:
+    raise ValueError("audio requires 'audio' in modalities.")
+  payload["generate_audio"] = generate_audio
+  voice = (
+      audio_cfg.get("voice") if isinstance(audio_cfg, dict) else None
+  ) or request.get("voice")
+  if voice:
+    if not isinstance(voice, str):
+      raise ValueError("voice must be text.")
+    payload["voice"] = voice
+  language = request.get("language")
+  if language:
+    if not isinstance(language, str):
+      raise ValueError("language must be text.")
+    payload["language"] = language
+  if request.get("max_completion_tokens") is not None:
+    payload["max_tokens"] = request["max_completion_tokens"]
+  for field in ("temperature", "top_p", "seed"):
+    if request.get(field) is not None:
+      payload[field] = request[field]
+  return payload
+
+
 class _Program(runners.Engine):
   """The program with one model loaded."""
 
@@ -237,7 +475,6 @@ class _Program(runners.Engine):
         _program(),
         "--serve_stdio",
         f"--model_path={path}",
-        f"--model_name={model.program_name}",
         f"--backend={accelerator}",
         f"--cache_dir={pathlib.Path(constants.LITERT_CLI_CACHE_DIR) / 'omni'}",
         f"--num_threads={_threads()}",
@@ -245,6 +482,8 @@ class _Program(runners.Engine):
         # give black pictures or no text.
         "--gpu_precision=fp32",
     ]
+    if model.program_name:
+      argv.insert(3, f"--model_name={model.program_name}")
     self._log = tempfile.TemporaryFile()
     try:
       self._process = subprocess.Popen(
@@ -286,16 +525,19 @@ class _Program(runners.Engine):
     """Returns a voice and a language that fit together, as far as known."""
     voice, language = options.get("voice"), options.get("language")
     if voice is not None:
-      # Also without the first part, as in the names of OpenAI: `alloy`.
-      names = [v for v in self._voices if voice in (v, v.partition("_")[2])]
-      # The program would take the path of a voice file as well.
-      if not names:
-        raise ValueError(
-            f"There is no voice '{voice}'. Voices: {', '.join(self._voices)}."
-        )
-      voice = names[0]
-      language = language or _LANGUAGES.get(voice[0])
-    elif language is not None:
+      if self._voices:
+        # Also without the first part, as in the names of OpenAI: `alloy`.
+        names = [v for v in self._voices if voice in (v, v.partition("_")[2])]
+        # The program would take the path of a voice file as well.
+        if not names:
+          raise ValueError(
+              f"There is no voice '{voice}'. Voices: {', '.join(self._voices)}."
+          )
+        voice = names[0]
+        language = language or _LANGUAGES.get(voice[0])
+      elif not _PLAIN_VOICE_RE.fullmatch(voice):
+        raise ValueError(f"voice must be a plain voice name, not {voice!r}.")
+    elif language is not None and self._voices:
       voice = next(
           (v for v in self._voices if _LANGUAGES.get(v[0]) == language), None
       )
@@ -324,6 +566,32 @@ class _Program(runners.Engine):
       while not {"finish", "error"} & set(answer):
         answer = self._answer()
       raise
+
+  def chat_completions(
+      self, request: Mapping[str, Any]
+  ) -> Iterator[dict[str, Any]]:
+    payload = _chat_to_stdio(request)
+    if "voice" in payload or "language" in payload:
+      payload.update(
+          self._voice({
+              k: payload[k] for k in ("voice", "language") if k in payload
+          })
+      )
+    emitted = False
+    for answer in self._ask(payload):
+      if "text" in answer and answer["text"]:
+        emitted = True
+        yield {"content": answer["text"]}
+      if "audio" in answer:
+        emitted = True
+        yield {
+            "audio": base64.b64decode(answer["audio"]),
+            "sample_rate": answer["sample_rate"],
+        }
+    if not emitted:
+      yield {"content": "", "finish_reason": "stop"}
+    else:
+      yield {"finish_reason": "stop"}
 
   def audio_transcriptions(
       self, request: Mapping[str, Any]
@@ -376,19 +644,22 @@ class OmniRunner(runners.EngineRunner):
 
   def _find(self, model: str) -> tuple[_Model, pathlib.Path | None] | None:
     """Returns the model for a repo id or a file, and the file if given."""
-    path = pathlib.Path(model)
+    path = pathlib.Path(model).expanduser()
     for known in _MODELS:
       if model.lower() == known.repo.lower():
         return known, None
       if path.name == known.file and path.is_file():
         return known, path
+    dynamic = _any2any_model_for_path(path)
+    if dynamic is not None:
+      return dynamic, path
     return None
 
   def match(self, model: str) -> runners.ModelInfo | None:
     found = self._find(model)
     if not found:
       return None
-    return runners.ModelInfo(apis={found[0].api: found[0].fields})
+    return runners.ModelInfo(apis=dict(found[0].apis))
 
   def load(self, model: str, settings: runners.Settings) -> runners.Engine:
     known, path = self._find(model)

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 import json
 import time
@@ -24,6 +25,7 @@ from typing import Any
 import uuid
 
 from litert_cli import runners
+from litert_cli.core import pieces as pieces_lib
 
 # About the service of OpenAI, or for LiteRT CLI. Engines do not get them.
 _NOT_FOR_ENGINES = frozenset((
@@ -41,6 +43,7 @@ _NOT_FOR_ENGINES = frozenset((
 _DEFAULTS = {
     "frequency_penalty": 0,
     "logprobs": False,
+    "modalities": ["text"],
     "n": 1,
     "parallel_tool_calls": True,
     "presence_penalty": 0,
@@ -50,7 +53,9 @@ _DEFAULTS = {
     "tools": [],
 }
 _TYPES = {
+    "audio": dict,
     "max_completion_tokens": int,
+    "modalities": list,
     "response_format": dict,
     "seed": int,
     "stream_options": dict,
@@ -59,6 +64,8 @@ _TYPES = {
     "top_p": (int, float),
 }
 _ROLES = ("system", "user", "assistant", "tool")
+_MODALITIES = frozenset(("text", "audio"))
+_AUDIO_FORMATS = frozenset(("wav", "pcm", "pcm16"))
 
 
 def _content(message: Mapping[str, Any], known: Collection[str]) -> Any:
@@ -226,6 +233,33 @@ def request(
         isinstance(schema, dict) and isinstance(schema.get("schema"), dict)
     ):
       raise ValueError("response_format is wrong.")
+  modalities = result.get("modalities")
+  if modalities is not None:
+    if not modalities or not all(
+        isinstance(m, str) and m in _MODALITIES for m in modalities
+    ):
+      raise ValueError("modalities must be a non-empty list of text or audio.")
+  audio = result.get("audio")
+  if audio is not None:
+    if "audio" not in (modalities or ()):
+      raise ValueError("audio requires 'audio' in modalities.")
+    voice = audio.get("voice")
+    if voice is not None and not isinstance(voice, str):
+      raise ValueError("audio.voice must be text.")
+    audio_format = audio.get("format")
+    if audio_format is not None and (
+        not isinstance(audio_format, str)
+        or audio_format.lower() not in _AUDIO_FORMATS
+    ):
+      raise ValueError("audio.format must be wav or pcm16.")
+    if (
+        fields.get("stream")
+        and isinstance(audio_format, str)
+        and audio_format.lower() == "wav"
+    ):
+      raise ValueError(
+          "Streaming audio requires audio.format='pcm16', not 'wav'."
+      )
   messages = result.get("messages")
   if not isinstance(messages, list) or not messages:
     raise ValueError("messages is missing.")
@@ -345,10 +379,24 @@ def answer(
   """Returns the whole answer to a request."""
   text = "".join(p.get("content") or "" for p in pieces)
   calls = _calls(c for p in pieces for c in p.get("tool_calls") or ())
-  message = {"role": "assistant", "content": text}
+  message: dict[str, Any] = {"role": "assistant", "content": text}
   reasoning = "".join(p.get("reasoning_content") or "" for p in pieces)
   if reasoning:
     message["reasoning_content"] = reasoning
+  audio_pieces = [p for p in pieces if p.get("audio")]
+  if audio_pieces:
+    audio_cfg = fields.get("audio") or {}
+    audio_format = str(audio_cfg.get("format") or "wav").lower()
+    if audio_format in ("pcm", "pcm16"):
+      audio_bytes = b"".join(p["audio"] for p in audio_pieces)
+    else:
+      audio_bytes = pieces_lib.wav(audio_pieces)
+    message["audio"] = {
+        "id": f"audio_{uuid.uuid4().hex[:24]}",
+        "data": base64.b64encode(audio_bytes).decode("ascii"),
+        "transcript": text,
+        "expires_at": int(time.time()) + 3600,
+    }
   last = pieces[-1] if pieces else {}
   finish = last.get("finish_reason") or "stop"
   if calls:
@@ -378,6 +426,15 @@ def events(
     runners.Error: If the engine has failed. Only before the first event; later
       it is told in an event.
   """
+  audio_cfg = fields.get("audio")
+  if (
+      isinstance(audio_cfg, Mapping)
+      and isinstance(audio_cfg.get("format"), str)
+      and audio_cfg["format"].lower() == "wav"
+  ):
+    raise ValueError(
+        "Streaming audio requires audio.format='pcm16', not 'wav'."
+    )
   head = _head(fields, "chat.completion.chunk")
 
   def event(delta: Mapping[str, Any], finish: str | None = None) -> str:
@@ -387,12 +444,22 @@ def events(
   piece = last = next(pieces, {})
   yield event({"role": "assistant", "content": ""})
   count = 0
+  audio_id: str | None = None
   try:
     while piece is not None:
       last = piece
       for name in ("reasoning_content", "content"):
         if piece.get(name):
           yield event({name: piece[name]})
+      if piece.get("audio"):
+        if audio_id is None:
+          audio_id = f"audio_{uuid.uuid4().hex[:24]}"
+        yield event({
+            "audio": {
+                "id": audio_id,
+                "data": base64.b64encode(piece["audio"]).decode("ascii"),
+            }
+        })
       if piece.get("tool_calls"):
         yield event({"tool_calls": _calls(piece["tool_calls"], count)})
         count += len(piece["tool_calls"])

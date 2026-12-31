@@ -88,6 +88,7 @@ _PIECES = {
         "content",
         "reasoning_content",
         "tool_calls",
+        "audio",
         "finish_reason",
         "usage",
     ),
@@ -179,6 +180,8 @@ class Engine:
       reasoning_content  a text: what the model thinks before it answers
       tool_calls         a list of {"function": {"name": ..., "arguments": ...}}
                          with the arguments as JSON text, each call complete
+      audio              bytes of 16-bit mono little-endian PCM speech output
+      sample_rate        int sample rate in Hz accompanying `audio`
       finish_reason      "stop", also after tool calls, or "length" if the
                          answer was cut off
       usage              {"prompt_tokens": ..., "completion_tokens": ...}

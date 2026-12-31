@@ -15,7 +15,10 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
+import wave
 
 from absl.testing import absltest
 from litert_cli import runners
@@ -355,6 +358,124 @@ class ChatApiTest(absltest.TestCase):
       next(chat_api.events(_fields(), fail(first=True)))
     events = list(chat_api.events(_fields(), fail(first=False)))
     self.assertIn("gone", events[-1])
+
+  def test_audio_modalities_request_validation(self):
+    # Default ["text"] is stripped so text-only models accept it.
+    self.assertEqual(
+        self._request(modalities=["text"]),
+        {"messages": [_HI]},
+    )
+    req = self._request(
+        modalities=["text", "audio"],
+        audio={"voice": "af_heart", "format": "wav"},
+    )
+    self.assertEqual(req["modalities"], ["text", "audio"])
+    self.assertEqual(req["audio"], {"voice": "af_heart", "format": "wav"})
+
+    for bad, msg in (
+        ({"modalities": []}, "non-empty list"),
+        ({"modalities": ["video"]}, "non-empty list"),
+        ({"modalities": "audio"}, "modalities has the wrong type"),
+        ({"audio": "wav"}, "audio has the wrong type"),
+        (
+            {"modalities": ["text"], "audio": {"format": "wav"}},
+            "audio requires 'audio' in modalities",
+        ),
+        (
+            {"audio": {"format": "wav"}},
+            "audio requires 'audio' in modalities",
+        ),
+        (
+            {"modalities": ["text", "audio"], "audio": {"voice": 123}},
+            "audio.voice must be text",
+        ),
+        (
+            {"modalities": ["text", "audio"], "audio": {"format": "ogg"}},
+            "audio.format must be wav or pcm16",
+        ),
+        (
+            {
+                "stream": True,
+                "modalities": ["text", "audio"],
+                "audio": {"format": "wav"},
+            },
+            "Streaming audio requires audio.format='pcm16'",
+        ),
+    ):
+      with self.subTest(bad):
+        with self.assertRaisesRegex(ValueError, msg):
+          self._request(**bad)
+
+    stream_pcm = self._request(
+        stream=True,
+        modalities=["text", "audio"],
+        audio={"format": "pcm16"},
+    )
+    self.assertEqual(stream_pcm["audio"], {"format": "pcm16"})
+
+  def test_answer_with_audio_wav_and_pcm(self):
+    pieces = [
+        {"content": "Hello "},
+        {"content": "world"},
+        {"audio": b"\x01\x00\x02\x00", "sample_rate": 24000},
+        {"audio": b"\x03\x00\x04\x00", "sample_rate": 24000},
+        {"finish_reason": "stop", "usage": _USAGE},
+    ]
+    ans = chat_api.answer(
+        _fields(modalities=["text", "audio"], audio={"format": "wav"}), pieces
+    )
+    msg = ans["choices"][0]["message"]
+    self.assertEqual(msg["content"], "Hello world")
+    self.assertIn("audio", msg)
+    self.assertTrue(msg["audio"]["id"].startswith("audio_"))
+    self.assertEqual(msg["audio"]["transcript"], "Hello world")
+    raw_wav = base64.b64decode(msg["audio"]["data"])
+    with wave.open(io.BytesIO(raw_wav)) as wf:
+      self.assertEqual(wf.getnchannels(), 1)
+      self.assertEqual(wf.getsampwidth(), 2)
+      self.assertEqual(wf.getframerate(), 24000)
+      self.assertEqual(wf.readframes(4), b"\x01\x00\x02\x00\x03\x00\x04\x00")
+
+    ans_pcm = chat_api.answer(
+        _fields(modalities=["text", "audio"], audio={"format": "pcm16"}), pieces
+    )
+    self.assertEqual(
+        base64.b64decode(ans_pcm["choices"][0]["message"]["audio"]["data"]),
+        b"\x01\x00\x02\x00\x03\x00\x04\x00",
+    )
+
+  def test_events_stream_audio_deltas(self):
+    events = self._events(
+        [
+            {"content": "Hi"},
+            {"audio": b"\x01\x00", "sample_rate": 24000},
+            {"audio": b"\x02\x00", "sample_rate": 24000},
+            {"finish_reason": "stop"},
+        ],
+        modalities=["text", "audio"],
+    )
+    audio_deltas = [
+        e["choices"][0]["delta"]["audio"]
+        for e in events
+        if "audio" in e["choices"][0]["delta"]
+    ]
+    self.assertLen(audio_deltas, 2)
+    self.assertEqual(audio_deltas[0]["id"], audio_deltas[1]["id"])
+    self.assertEqual(base64.b64decode(audio_deltas[0]["data"]), b"\x01\x00")
+    self.assertEqual(base64.b64decode(audio_deltas[1]["data"]), b"\x02\x00")
+    self.assertNotIn("sample_rate", audio_deltas[0])
+
+    with self.assertRaisesRegex(
+        ValueError, "Streaming audio requires audio.format='pcm16'"
+    ):
+      next(
+          chat_api.events(
+              _fields(
+                  modalities=["text", "audio"], audio={"format": "wav"}
+              ),
+              iter([{"audio": b"\x01\x00", "sample_rate": 24000}]),
+          )
+      )
 
 
 if __name__ == "__main__":

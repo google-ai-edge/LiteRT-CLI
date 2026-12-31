@@ -15,10 +15,12 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import pathlib
 import platform
+import struct
 import sys
 from unittest import mock
 
@@ -37,13 +39,20 @@ _FAKE = r"""#!/bin/sh
 printf '%s\n' "$*" >> "$0.log"
 case "$*" in *--backend=npu*) echo "no NPU here" >&2; exit 1 ;; esac
 echo loading
-echo '@@ {"ready": true, "voices": ["af_heart", "bf_emma"]}'
+if [ -n "$FAKE_OMNI_NO_VOICES" ]; then
+  echo '@@ {"ready": true}'
+else
+  echo '@@ {"ready": true, "voices": ["af_heart", "bf_emma"]}'
+fi
 while read -r line; do
   printf '%s\n' "$line" >> "$0.log"
   case "$line" in
     cancel) continue ;;
     *'"bad"'*) echo '@@ {"id": 1, "error": "cannot say this"}'; continue ;;
     *'"crash"'*) echo "out of memory" >&2; exit 1 ;;
+    *'"generate_audio": true'*'"system"'*|*'"system"'*'"generate_audio": true'*)
+      echo '@@ {"id": 1, "text": "Hello"}'
+      echo '@@ {"id": 1, "audio": "AAAAAAAAAAA=", "sample_rate": 24000}' ;;
     *audio_file*)
       echo '@@ {"id": 1, "text": " Hello"}'
       echo '@@ {"id": 1, "text": " there."}' ;;
@@ -55,6 +64,9 @@ while read -r line; do
   echo '@@ {"id": 1, "finish": "stop"}'
 done
 """
+
+
+_DUMMY_LITERTLM_HEADER = b"LITERTLM" + b"\x00" * 16 + struct.pack("<Q", 64)
 
 
 class OmniTest(absltest.TestCase):
@@ -249,6 +261,351 @@ class OmniTest(absltest.TestCase):
       with self.assertRaisesRegex(runners.Error, "are a preview"):
         self._load(_BONSAI)
     self.download.assert_not_called()
+
+  def _fake_peek_module(
+      self,
+      sections: list[tuple[int, str | None]],
+      model_oneof: str | None = None,
+  ) -> mock.MagicMock:
+    """Returns a fake `litert_lm_builder.litertlm_peek` module."""
+    peek = mock.MagicMock()
+    peek.schema.AnySectionDataType.Any2AnyMetadataProto = 13
+    peek.schema.AnySectionDataType.TFLiteModel = 3
+    if model_oneof is not None:
+      meta = peek.any2any_metadata_pb2.Any2AnyMetadata.return_value
+      meta.any2any_model_type.WhichOneof.return_value = model_oneof
+    else:
+      peek.any2any_metadata_pb2 = None
+    sec_objs = []
+    for dtype, model_type in sections:
+      sec = mock.MagicMock()
+      sec.DataType.return_value = dtype
+      sec.BeginOffset.return_value = 0
+      sec.EndOffset.return_value = 0
+      sec._model_type = model_type
+      sec_objs.append(sec)
+    sec_meta = (
+        peek.read_litertlm_header.return_value.SectionMetadata.return_value
+    )
+    sec_meta.ObjectsLength.return_value = len(sec_objs)
+    sec_meta.Objects.side_effect = lambda idx: sec_objs[idx]
+    peek.get_model_type.side_effect = lambda sec: sec._model_type
+    return peek
+
+  def test_any2any_litertlm_autodetect_and_chat_with_audio(self):
+    bundle = self.dir / "custom_omni_5_5.litertlm"
+    bundle.write_bytes(_DUMMY_LITERTLM_HEADER)
+    peek = self._fake_peek_module(
+        [
+            (13, None),  # Any2AnyMetadataProto
+            (3, "tf_lite_llm_backbone"),
+            (3, "tf_lite_vision_encoder"),
+            (3, "tf_lite_audio_encoder"),
+            (3, "tf_lite_tts_projector"),
+            (3, "tf_lite_tts_decoder"),
+            (3, "tf_lite_audio_vocoder"),
+        ],
+        model_oneof="minicpm_o",
+    )
+    with mock.patch.dict(
+        sys.modules, {"litert_lm_builder.litertlm_peek": peek}
+    ):
+      match = runners.find(str(bundle))
+      self.assertIsNotNone(match)
+      self.assertEqual(match.name, "omni")
+      self.assertEqual(
+          list(match.info.apis),
+          [runners.CHAT_COMPLETIONS],
+      )
+      chat_fields = match.info.apis[runners.CHAT_COMPLETIONS]
+      for f in ("modalities", "audio", "image_url", "input_audio"):
+        self.assertIn(f, chat_fields)
+
+      engine = match.runner.load(str(bundle), runners.Settings("cpu"))
+      self.addCleanup(engine.close)
+      pieces = list(
+          engine.chat_completions({
+              "messages": [
+                  {"role": "system", "content": "Be brief."},
+                  {
+                      "role": "user",
+                      "content": [
+                          {"type": "text", "text": ""},
+                          {"type": "text", "text": "Describe"},
+                          {
+                              "type": "image_url",
+                              "image_url": {
+                                  "url": "data:image/png;base64,UE5H"
+                              },
+                          },
+                          {
+                              "type": "input_audio",
+                              "input_audio": {"data": "V0FW", "format": "wav"},
+                          },
+                      ],
+                  },
+              ],
+              "modalities": ["text", "audio"],
+              "audio": {"voice": "af_heart", "format": "wav"},
+              "max_completion_tokens": 32,
+          })
+      )
+    self.assertEqual(
+        pieces,
+        [
+            {"content": "Hello"},
+            {"audio": bytes(8), "sample_rate": 24000},
+            {"finish_reason": "stop"},
+        ],
+    )
+    sent = json.loads(self._logged()[-1])
+    self.assertEqual(sent["system"], "Be brief.")
+    self.assertEqual(sent["text"], "Describe")
+    self.assertEqual(sent["image"], "UE5H")
+    self.assertEqual(sent["audio_file"], "V0FW")
+    self.assertTrue(sent["generate_audio"])
+    self.assertEqual(sent["max_tokens"], 32)
+    self.assertIn("--model_name=minicpm-o", self._logged()[0])
+
+  def test_any2any_incomplete_tts_bundle_is_chat_only(self):
+    bundle = self.dir / "partial_omni.litertlm"
+    bundle.write_bytes(_DUMMY_LITERTLM_HEADER)
+    for label, sections in (
+        (
+            "decoder_only",
+            [
+                (13, None),
+                (3, "tf_lite_llm_backbone"),
+                (3, "tf_lite_tts_decoder"),
+            ],
+        ),
+        ("no_model_types", [(13, None)]),
+    ):
+      with self.subTest(label):
+        peek = self._fake_peek_module(sections)
+        with mock.patch.dict(
+            sys.modules, {"litert_lm_builder.litertlm_peek": peek}
+        ):
+          match = runners.find(str(bundle))
+          self.assertIsNotNone(match)
+          self.assertEqual(list(match.info.apis), [runners.CHAT_COMPLETIONS])
+          chat_fields = match.info.apis[runners.CHAT_COMPLETIONS]
+          self.assertNotIn("modalities", chat_fields)
+          self.assertNotIn("audio", chat_fields)
+
+  def test_any2any_chat_rejects_unsupported_multiturn_and_duplicate_media(self):
+    bundle = self.dir / "custom_omni.litertlm"
+    bundle.write_bytes(_DUMMY_LITERTLM_HEADER)
+    peek = self._fake_peek_module(
+        [
+            (13, None),
+            (3, "tf_lite_llm_backbone"),
+            (3, "tf_lite_vision_encoder"),
+            (3, "tf_lite_audio_encoder"),
+            (3, "tf_lite_tts_projector"),
+            (3, "tf_lite_tts_decoder"),
+            (3, "tf_lite_audio_vocoder"),
+        ],
+        model_oneof="minicpm_o",
+    )
+    with mock.patch.dict(
+        sys.modules, {"litert_lm_builder.litertlm_peek": peek}
+    ):
+      engine = self._load(str(bundle))
+    for label, req, msg in (
+        (
+            "assistant_turn",
+            {
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello"},
+                    {"role": "user", "content": "Again"},
+                ]
+            },
+            "single-turn user messages",
+        ),
+        (
+            "two_images",
+            {
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,QQ=="},
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,Qg=="},
+                        },
+                    ],
+                }]
+            },
+            "at most one image_url",
+        ),
+        (
+            "two_audio_mixed",
+            {
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "QQ==", "format": "pcm16"},
+                        },
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "Qg==", "format": "wav"},
+                        },
+                    ],
+                }]
+            },
+            "at most one input_audio",
+        ),
+        (
+            "text_modality_with_audio",
+            {
+                "messages": [{"role": "user", "content": "Hi"}],
+                "modalities": ["text"],
+                "audio": {"voice": "af_heart", "format": "wav"},
+            },
+            "audio requires 'audio' in modalities",
+        ),
+        (
+            "non_string_system",
+            {
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": [{
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,QQ=="},
+                        }],
+                    },
+                    {"role": "user", "content": "Hi"},
+                ]
+            },
+            "system message content must be text",
+        ),
+        (
+            "unsupported_part_type",
+            {
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "audio", "data": "QQ=="}],
+                }]
+            },
+            "Unsupported content part type",
+        ),
+    ):
+      with self.subTest(label), self.assertRaisesRegex(ValueError, msg):
+        next(engine.chat_completions(req))
+
+  def test_empty_voices_rejects_file_paths(self):
+    with mock.patch.dict(os.environ, FAKE_OMNI_NO_VOICES="1"):
+      engine = self._load(_KOKORO)
+      for bad_voice in ("/etc/passwd", "../voice", "local.wav", "a/b"):
+        with self.subTest(bad_voice):
+          with self.assertRaisesRegex(ValueError, "plain voice name"):
+            next(engine.audio_speech({"input": "Hi", "voice": bad_voice}))
+      pieces = list(engine.audio_speech({"input": "Hi", "voice": "Chelsie"}))
+      self.assertLen(pieces, 2)
+      self.assertEqual(json.loads(self._logged()[-1])["voice"], "Chelsie")
+
+  def test_real_litertlm_peek_contract(self):
+    builder_mod = None
+    for prefix in (
+        "litert_lm_builder",
+        "google3.third_party.odml.litert_lm.python.litert_lm_builder",
+    ):
+      try:
+        builder_mod = importlib.import_module(f"{prefix}.litertlm_builder")
+        break
+      except ImportError:
+        continue
+    if builder_mod is None:
+      self.skipTest("litert_lm_builder is not installed.")
+    meta_path = self.dir / "any2any.textproto"
+    meta_path.write_text("any2any_model_type { minicpm_o {} }\n")
+    dummy_tflite = self.dir / "dummy.tflite"
+    dummy_tflite.write_bytes(b"TFL3\x00\x00\x00\x00")
+
+    full_bundle = self.dir / "renamed_omni_5_5.litertlm"
+    builder = builder_mod.LitertLmFileBuilder()
+    builder.add_any2any_metadata(str(meta_path))
+    for section in (
+        "tf_lite_text_embedder",
+        "tf_lite_llm_backbone",
+        "tf_lite_vision_encoder",
+        "tf_lite_audio_encoder",
+        "tf_lite_tts_projector",
+        "tf_lite_tts_decoder",
+        "tf_lite_audio_vocoder",
+    ):
+      builder.add_tflite_model(str(dummy_tflite), section)
+    with full_bundle.open("wb") as f:
+      builder.build(f)
+
+    # Incomplete bundle (missing vocoder) stays chat-only without audio output.
+    chat_only_bundle = self.dir / "chat_only_omni.litertlm"
+    b2 = builder_mod.LitertLmFileBuilder()
+    b2.add_any2any_metadata(str(meta_path))
+    for section in (
+        "tf_lite_text_embedder",
+        "tf_lite_llm_backbone",
+        "tf_lite_tts_projector",
+        "tf_lite_tts_decoder",
+    ):
+      b2.add_tflite_model(str(dummy_tflite), section)
+    with chat_only_bundle.open("wb") as f:
+      b2.build(f)
+
+    match = runners.find(str(full_bundle))
+    self.assertIsNotNone(match)
+    self.assertEqual(match.name, "omni")
+    self.assertEqual(list(match.info.apis), [runners.CHAT_COMPLETIONS])
+    chat_fields = match.info.apis[runners.CHAT_COMPLETIONS]
+    for f in ("modalities", "audio", "image_url", "input_audio"):
+      self.assertIn(f, chat_fields)
+    engine = match.runner.load(str(full_bundle), runners.Settings("cpu"))
+    self.addCleanup(engine.close)
+    launch = self._logged()[0]
+    self.assertIn("--serve_stdio", launch)
+    self.assertIn("--model_name=minicpm-o", launch)
+    self.assertIn(f"--model_path={full_bundle}", launch)
+    self.assertIn("--backend=cpu", launch)
+
+    match2 = runners.find(str(chat_only_bundle))
+    self.assertIsNotNone(match2)
+    self.assertEqual(list(match2.info.apis), [runners.CHAT_COMPLETIONS])
+    self.assertNotIn("modalities", match2.info.apis[runners.CHAT_COMPLETIONS])
+    self.assertNotIn("audio", match2.info.apis[runners.CHAT_COMPLETIONS])
+
+  def test_non_any2any_litertlm_is_not_matched_by_omni(self):
+    llm_bundle = self.dir / "plain_llm.litertlm"
+    llm_bundle.write_bytes(_DUMMY_LITERTLM_HEADER)
+    peek = self._fake_peek_module([
+        (5, None),  # LlmMetadataProto
+        (3, "tf_lite_prefill_decode"),
+    ])
+    with mock.patch.dict(
+        sys.modules, {"litert_lm_builder.litertlm_peek": peek}
+    ):
+      self.assertIsNone(runners.find(str(llm_bundle)))
+
+  def test_malformed_litertlm_header_bounds_skips_peek(self):
+    peek = mock.MagicMock()
+    for label, header_end in (("underflow", 16), ("oversized", 10**9)):
+      with self.subTest(label):
+        bad = self.dir / f"bad_{label}.litertlm"
+        bad.write_bytes(
+            b"LITERTLM" + b"\x00" * 16 + struct.pack("<Q", header_end)
+        )
+        with mock.patch.dict(
+            sys.modules, {"litert_lm_builder.litertlm_peek": peek}
+        ):
+          self.assertIsNone(runners.find(str(bad)))
+    peek.read_litertlm_header.assert_not_called()
 
 
 if __name__ == "__main__":
