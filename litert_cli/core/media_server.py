@@ -25,6 +25,7 @@ routes of the OpenAI API, if they are for a model of an `EngineRunner`:
 - POST /v1/audio/speech
 - POST /v1/images/generations
 - POST /v1/embeddings
+- GET /v1/realtime, as a WebSocket
 
 GET /v1/models lists the models of all. GET /health checks liveness.
 """
@@ -53,9 +54,11 @@ import urllib.parse
 from litert_cli import runners
 from litert_cli.core import chat_api
 from litert_cli.core import pieces
+from litert_cli.core import realtime_api
 from litert_cli.core import responses_api
 from litert_cli.core import runner_process
 from litert_cli.core import server_process
+from litert_cli.core import websocket
 
 _ROUTES = {
     "/v1/audio/transcriptions": runners.AUDIO_TRANSCRIPTIONS,
@@ -66,6 +69,8 @@ _ROUTES = {
 _MAX_BODY = 200 * 1024 * 1024
 _MAX_LINE = 65536
 _MAX_IMAGES = 4
+_SEND_SECONDS = 30  # A client that takes nothing for so long has left.
+_KEY_OFFER = "openai-insecure-api-key."  # As browsers do it with OpenAI.
 # `litert-lm serve` answers one request at a time and lets 5 wait. macOS refuses
 # more, so they wait here.
 _MAX_CHATS = 4
@@ -269,6 +274,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         provided = token.strip()
     if not provided:
       provided = (self.headers.get("X-API-Key") or "").strip()
+    if not provided:  # A browser cannot send the others with a WebSocket.
+      for offer in self._subprotocols():
+        if offer.startswith(_KEY_OFFER):
+          provided = offer.removeprefix(_KEY_OFFER)
     if provided and hmac.compare_digest(
         provided.encode("utf-8"), expected.encode("utf-8")
     ):
@@ -315,6 +324,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
       return
     if is_health:
       self._send_json({"status": "ok"})
+      return
+    if path == "/v1/realtime" and self.command == "GET":
+      self._converse()
       return
     server_name = self._model(body) if self.server.servers else None
     if server_name and (server := self.server.servers.get(server_name)):
@@ -467,6 +479,64 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     if model and runners.CHAT_COMPLETIONS in model.info.apis:
       return model
     return None
+
+  def _converse(self) -> None:
+    """Has a conversation by voice over a WebSocket."""
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+    name = query.get("model", [""])[0]
+    model = self.server.media.get(name)
+    fields = model.info.apis.get(runners.CHAT_COMPLETIONS, ()) if model else ()
+    if not model or not {"input_audio", "modalities", "audio"} <= set(fields):
+      self._fail(404, f"No model {name!r} on this server hears and speaks.")
+      return
+    key = self.headers.get("Sec-WebSocket-Key")
+    if (
+        (self.headers.get("Upgrade") or "").lower() != "websocket"
+        or self.headers.get("Sec-WebSocket-Version") != "13"
+        or not key
+    ):
+      self._fail(426, "Connect with a WebSocket of version 13.")
+      return
+    self.close_connection = True
+    self.send_response(101)
+    self.send_header("Upgrade", "websocket")
+    self.send_header("Connection", "Upgrade")
+    self.send_header("Sec-WebSocket-Accept", websocket.accept_key(key))
+    if "realtime" in self._subprotocols():  # Or browsers hang up.
+      self.send_header("Sec-WebSocket-Protocol", "realtime")
+    self.end_headers()
+    websocket.notice_silence(self.connection, _SEND_SECONDS)
+    client = websocket.WebSocket(self.connection, self.rfile)
+
+    def transcriber(wanted: str) -> realtime_api.Ask | None:
+      all_media = self.server.media
+      for media in (all_media.get(wanted), model, *all_media.values()):
+        if media and runners.AUDIO_TRANSCRIPTIONS in media.info.apis:
+          return media.ask
+      return None
+
+    session = realtime_api.Session(
+        name,
+        model.ask,
+        transcriber,
+        lambda event: client.send(json.dumps(event)),
+    )
+    threading.Thread(target=session.run, daemon=True).start()
+    try:
+      while (text := client.receive()) is not None:
+        try:
+          session.receive(json.loads(text))
+        except (ValueError, RecursionError) as e:
+          error = {"type": "invalid_request_error", "message": str(e)}
+          client.send(json.dumps({"type": "error", "error": error}))
+    except websocket.ProtocolError as e:
+      client.close(e.status)
+    finally:
+      session.close()
+
+  def _subprotocols(self) -> list[str]:
+    offers = ",".join(self.headers.get_all("Sec-WebSocket-Protocol") or [])
+    return [offer.strip() for offer in offers.split(",")]
 
   def _check_client(self) -> None:
     """Raises an error if the client has left."""

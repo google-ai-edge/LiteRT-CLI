@@ -797,6 +797,12 @@ The server answers `/v1/audio/transcriptions`, `/v1/audio/speech` (WAV) and
 `/v1/images/generations` (PNG as `b64_json`) of the OpenAI API. Each of these
 models has a process of its own. Fields that a model does not have are an error.
 
+If a chat model hears and speaks, the server also answers `/v1/realtime`, the
+Realtime API of OpenAI over a WebSocket. Voice apps use it to talk to the model
+without transcripts in between: the answer starts sooner, and the user can
+interrupt it. Sound is 24 kHz PCM in both directions, `server_vad` finds the end
+of each utterance, and tools are ignored.
+
 A package can add a runner for other models, without a change to LiteRT CLI. The
 runner says which models it knows and loads an engine. The methods of the engine
 have the names of the OpenAI API: `/v1/audio/speech` is `audio_speech`, with the

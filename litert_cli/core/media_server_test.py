@@ -128,6 +128,16 @@ class MediaServerTest(absltest.TestCase):
             ("brush", {runners.IMAGES_GENERATIONS: ["seed", "size"]}),
             ("mind", {runners.CHAT_COMPLETIONS: ["max_completion_tokens"]}),
             ("vec", {runners.EMBEDDINGS: ["dimensions"]}),
+            (
+                "omni",
+                {
+                    runners.CHAT_COMPLETIONS: [
+                        "input_audio",
+                        "modalities",
+                        "audio",
+                    ]
+                },
+            ),
         )
     }
     server = media_server.Server("127.0.0.1", 0, media, chat_port, servers)
@@ -830,6 +840,117 @@ class MediaServerTest(absltest.TestCase):
       with self.subTest(headers):
         self.assertEqual(self._ask("/v1/x", "text", headers)[0], status)
 
+  def _connect(self, model: str, **headers: str) -> socket.socket:
+    connection = socket.create_connection(self.server.server_address, 20)
+    self.addCleanup(connection.close)
+    headers = {
+        "Upgrade": "websocket",
+        "Connection": "Upgrade",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version": "13",
+    } | headers
+    lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    connection.sendall(
+        f"GET /v1/realtime?model={model} HTTP/1.1\r\n{lines}\r\n".encode()
+    )
+    return connection
+
+  def test_a_conversation_by_voice(self):
+    connection = self._connect("omni")
+    file = connection.makefile("rb")
+    head = b"".join(iter(file.readline, b"\r\n"))
+    self.assertStartsWith(head, b"HTTP/1.1 101 ")
+    self.assertIn(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", head)  # From RFC 6455.
+
+    def read():
+      first, size = file.read(2)
+      if size == 126:
+        size = int.from_bytes(file.read(2), "big")
+      return first, file.read(size)
+
+    def write(first: int, text: bytes):
+      mask = b"\1\2\3\4"
+      data = bytes(x ^ mask[i % 4] for i, x in enumerate(text))
+      connection.sendall(bytes((first, 0x80 | len(text))) + mask + data)
+
+    self.assertEqual(json.loads(read()[1])["type"], "session.created")
+    write(0x89, b"ping")
+    self.assertEqual(read(), (0x8A, b"ping"))
+    write(
+        0x81,
+        b'{"type": "conversation.item.create", "item": {"type": "message",'
+        b' "role": "user"}}',
+    )
+    self.assertEqual(json.loads(read()[1])["type"], "conversation.item.added")
+    write(0x01, b'{"type": "response.')  # In two parts.
+    write(0x80, b'create"}')
+    self.assertEqual(json.loads(read()[1])["type"], "response.created")
+    while json.loads(read()[1])["type"] != "response.done":
+      pass
+    for wrong in (b"[]", b"{", b'{"type": "x"}', b"\xe4\xbd\xa0"):
+      write(0x81, wrong)
+      self.assertEqual(json.loads(read()[1])["type"], "error")
+    write(0x88, b"")
+    self.assertEqual(read()[0], 0x88)
+    self.assertEqual(file.read(), b"")
+
+  def test_connections_that_cannot_talk(self):
+    for model, headers, status in (
+        ("mind", {}, 404),
+        ("none", {}, 404),
+        ("omni", {"Upgrade": "h2c"}, 426),
+        ("omni", {"Sec-WebSocket-Version": "8"}, 426),
+        ("omni", {"Origin": "https://example.com"}, 403),
+    ):
+      with self.subTest(model=model, **headers):
+        answer = self._connect(model, **headers).recv(99)
+        self.assertStartsWith(answer, f"HTTP/1.1 {status}".encode())
+    for frames, status in (
+        (b"\x81\1x", 1002),  # Without a mask.
+        (b"\x89\xfe\1\0mask" + b"x" * 256, 1002),  # A long ping.
+        (b"\x09\x80mask", 1002),  # A part of a ping.
+        (b"\x82\x80mask", 1003),
+        (b"\x81\x81\0\0\0\0\xff", 1007),
+        (b"\x81\xff" + (1 << 40).to_bytes(8, "big") + b"mask", 1009),
+    ):
+      with self.subTest(frames[:9]):
+        connection = self._connect("omni")
+        file = connection.makefile("rb")
+        connection.sendall(frames)
+        self.assertEndsWith(
+            file.read(), b"\x88\2" + status.to_bytes(2, "big")
+        )
+
+  def test_browsers_offer_their_key_as_a_protocol(self):
+    self.server.api_key = "secret"
+    for offer, status in (
+        ("realtime, openai-insecure-api-key.secret", b"101"),
+        ("realtime, openai-insecure-api-key.guess", b"401"),
+        ("realtime", b"401"),
+    ):
+      with self.subTest(offer):
+        connection = self._connect("omni", **{"Sec-WebSocket-Protocol": offer})
+        answer = connection.recv(999)
+        self.assertStartsWith(answer, b"HTTP/1.1 " + status)
+        self.assertEqual(
+            b"Sec-WebSocket-Protocol: realtime\r\n" in answer, status == b"101"
+        )
+
+  def test_a_client_that_takes_nothing_does_not_hold_the_model(self):
+    self.enterContext(mock.patch.object(media_server, "_SEND_SECONDS", 1))
+    self.more = 10**6
+    connection = self._connect("omni")
+    part = {"type": "input_text", "text": "Hi"}
+    item = {"type": "message", "role": "user", "content": [part]}
+    for event in (
+        {"type": "conversation.item.create", "item": item},
+        {"type": "response.create"},
+    ):
+      text = json.dumps(event).encode()
+      connection.sendall(bytes((0x81, 0xFE)) + len(text).to_bytes(2, "big"))
+      connection.sendall(bytes(4) + text)
+    self.assertTrue(self.left.wait(20))
+
   def _raw(self, request: bytes, *, leave: bool = True) -> bytes:
     address = ("127.0.0.1", self.server.server_port)
     with socket.create_connection(address, timeout=20) as s:
@@ -911,11 +1032,20 @@ class MediaServerTest(absltest.TestCase):
     for server, expected in (
         (
             self.server,
-            ["chat", "ear", "voice", "one-voice", "brush", "mind", "vec"],
+            [
+                "chat",
+                "ear",
+                "voice",
+                "one-voice",
+                "brush",
+                "mind",
+                "vec",
+                "omni",
+            ],
         ),
         (
             self._serve(None),
-            ["ear", "voice", "one-voice", "brush", "mind", "vec"],
+            ["ear", "voice", "one-voice", "brush", "mind", "vec", "omni"],
         ),
     ):
       _, body = self._ask("/v1/models", method="GET", server=server)
