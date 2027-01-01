@@ -64,6 +64,7 @@ _ROUTES = {
     "/v1/embeddings": runners.EMBEDDINGS,
 }
 _MAX_BODY = 200 * 1024 * 1024
+_MAX_LINE = 65536
 _MAX_IMAGES = 4
 # `litert-lm serve` answers one request at a time and lets 5 wait. macOS refuses
 # more, so they wait here.
@@ -400,19 +401,60 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     ):
       self._fail(403, f"This server is not {', '.join(hosts)}.")
       return None
-    sizes = self.headers.get_all("Content-Length") or ["0"]
+    sizes = self.headers.get_all("Content-Length")
+    if codings := self.headers.get_all("Transfer-Encoding"):
+      if (
+          sizes
+          or [c.strip(" \t").lower() for c in codings] != ["chunked"]
+          or self.request_version == "HTTP/1.0"
+      ):
+        self._fail(400, "Transfer-Encoding is wrong.")
+        return None
+      return self._read_chunks()
+    sizes = sizes or ["0"]
     if len(sizes) > 1 or not re.fullmatch("[0-9]{1,18}", sizes[0]):
       self._fail(400, "Content-Length is wrong.")
       return None
     size = int(sizes[0])
-    if size > _MAX_BODY or self.headers.get_all("Transfer-Encoding"):
-      self._fail(413, "The request is too large or has no Content-Length.")
+    if size > _MAX_BODY:
+      self._fail(413, "The request is too large.")
       return None
     body = self.rfile.read(size)
     if len(body) < size:
       self._fail(400, "The request is not complete.")
       return None
     return body
+
+  def _read_chunks(self) -> bytes | None:
+    """Returns a body that comes in chunks, or None after refusing it."""
+    body = bytearray()
+    while True:
+      # The size in hex, and maybe an extension, which means nothing here.
+      head = re.fullmatch(
+          rb"([0-9A-Fa-f]{1,16})[ \t]*(?:;[^\r\n]*)?\r\n",
+          self.rfile.readline(_MAX_LINE),
+      )
+      if not head:
+        self._fail(400, "The request is not complete.")
+        return None
+      size = int(head[1], 16)
+      if not size:
+        break
+      if len(body) + size > _MAX_BODY:
+        self._fail(413, "The request is too large.")
+        return None
+      body += self.rfile.read(size)
+      if self.rfile.read(2) != b"\r\n":
+        self._fail(400, "The request is not complete.")
+        return None
+    for _ in range(100):  # More headers can follow, which mean nothing here.
+      line = self.rfile.readline(_MAX_LINE)
+      if line == b"\r\n":
+        return bytes(body)
+      if not line.endswith(b"\r\n"):
+        break
+    self._fail(400, "The request is not complete.")
+    return None
 
   def _chat_model(self, body: bytes) -> Media | None:
     """Returns the model of a runner that a chat is for, if it is for one."""

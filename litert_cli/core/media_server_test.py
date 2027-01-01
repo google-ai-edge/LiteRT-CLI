@@ -830,11 +830,12 @@ class MediaServerTest(absltest.TestCase):
       with self.subTest(headers):
         self.assertEqual(self._ask("/v1/x", "text", headers)[0], status)
 
-  def _raw(self, request: bytes) -> bytes:
+  def _raw(self, request: bytes, *, leave: bool = True) -> bytes:
     address = ("127.0.0.1", self.server.server_port)
     with socket.create_connection(address, timeout=20) as s:
       s.sendall(request)
-      s.shutdown(socket.SHUT_WR)
+      if leave:
+        s.shutdown(socket.SHUT_WR)
       return b"".join(iter(lambda: s.recv(65536), b""))
 
   def test_wrong_lengths_do_not_reach_the_chat_server(self):
@@ -843,8 +844,9 @@ class MediaServerTest(absltest.TestCase):
         (b"Content-Length: 1000", b"400"),
         (b"Content-Length: +2", b"400"),
         (b"Content-Length: 999999999999", b"413"),
-        (b"Transfer-Encoding: chunked", b"413"),
-        (b"Transfer-Encoding:\r\nTransfer-Encoding: chunked", b"413"),
+        (b"Transfer-Encoding: gzip, chunked", b"400"),
+        (b"Transfer-Encoding:\r\nTransfer-Encoding: chunked", b"400"),
+        (b"Transfer-Encoding: chunked\r\nContent-Length: 2", b"400"),
         (b"Origin: http://localhost\r\nOrigin: https://a.com", b"403"),
         (b"Host: localhost\r\nHost: a.com", b"403"),
     ):
@@ -852,6 +854,42 @@ class MediaServerTest(absltest.TestCase):
         answer = self._raw(b"POST /v1/x HTTP/1.1\r\n" + head + b"\r\n\r\nhi")
         self.assertStartsWith(answer, b"HTTP/1.1 " + status)
         self.assertEqual(answer.count(b"HTTP/1.1"), 1)
+
+  def test_a_request_in_chunks(self):
+    sent = json.dumps({"model": "voice", "input": "Hi"}).encode()
+    chunks = b"5;a=b\r\n%s\r\n%X\r\n%s\r\n" % (
+        sent[:5],
+        len(sent) - 5,
+        sent[5:],
+    )
+    head = (
+        b"POST /v1/audio/speech HTTP/1.1\r\nContent-Type: application/json\r\n"
+        b"Transfer-Encoding: Chunked\r\n\r\n"
+    )
+    last = b"GET /v1/models HTTP/1.1\r\nConnection: close\r\n\r\n"
+    for end in (b"0\r\n\r\n", b"0\r\nA: b\r\n\r\n"):
+      with self.subTest(end):
+        # The next request starts right behind it.
+        answer = self._raw(head + chunks + end + last, leave=False)
+        self.assertEqual(answer.count(b"HTTP/1.1 200"), 2)
+    self.assertEqual(
+        self.asked, [(runners.AUDIO_SPEECH, {"input": "Hi"})] * 2
+    )
+    for wrong, status in (
+        (chunks, b"400"),
+        (chunks + b"0\r\n", b"400"),
+        (chunks + b"0\r\n" + b"A: b\r\n" * 200 + b"\r\n", b"400"),
+        (b"5\r\nhi", b"400"),
+        (b"1\r\nhi\r\n0\r\n\r\n", b"400"),
+        (b"-1\r\n", b"400"),
+        (b"2\nhi\n0\n\n", b"400"),
+        (b"FFFFFFFFFF\r\n", b"413"),
+    ):
+      with self.subTest(wrong):
+        answer = self._raw(head + wrong)
+        self.assertStartsWith(answer, b"HTTP/1.1 " + status)
+        self.assertEqual(answer.count(b"HTTP/1.1"), 1)
+    self.assertLen(self.asked, 2)
 
   def test_an_answer_that_is_cut_off_ends_the_connection(self):
     answer = self._raw(
