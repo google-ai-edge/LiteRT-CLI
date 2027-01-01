@@ -28,16 +28,26 @@ on:
     - cron: '0 7 * * *'
       timezone: 'America/Los_Angeles'
 
+permissions: {}
+
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: false
+
 jobs:
   build-nightly:
     name: Build and Release Python Wheel Nightly
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
 
       - name: Set up Python
         run: uv python install
@@ -47,7 +57,7 @@ jobs:
           python tools/build_wheels.py --type nightly
 
       - name: Upload Nightly Wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: litert-cli-nightly-wheel
           path: dist/*.whl
@@ -61,7 +71,7 @@ jobs:
     name: Test Install and Import litert-cli-nightly
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -70,7 +80,7 @@ jobs:
           python -m pip install --upgrade pip
 
       - name: Download Nightly Wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: litert-cli-nightly-wheel
           path: ./dist
@@ -103,20 +113,130 @@ jobs:
     name: Publish to PyPI
     needs: test-before-publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Download Nightly Wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: litert-cli-nightly-wheel
           path: ./dist
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - name: Validate distributions and extract metadata BEFORE GCP auth
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import email, glob, json, os, re, sys, tarfile, zipfile
+          files = sorted(glob.glob("dist/**/*.whl", recursive=True) + glob.glob("dist/**/*.tar.gz", recursive=True))
+          if not files:
+            sys.exit("ERROR: no .whl or .tar.gz distributions found in dist/")
+          pairs = {}
+          for path in files:
+            if path.endswith(".whl"):
+              with zipfile.ZipFile(path) as zf:
+                metas = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+                if len(metas) != 1:
+                  sys.exit(f"ERROR: expected 1 METADATA in {path}, found {len(metas)}")
+                msg = email.message_from_bytes(zf.read(metas[0]))
+            else:
+              with tarfile.open(path, "r:gz") as tf:
+                infos = [
+                    m for m in tf.getmembers()
+                    if m.isfile() and len(m.name.strip("/").split("/")) == 2 and m.name.endswith("/PKG-INFO")
+                ]
+                if len(infos) != 1:
+                  sys.exit(f"ERROR: expected 1 top-level PKG-INFO in {path}, found {len(infos)}")
+                msg = email.message_from_bytes(tf.extractfile(infos[0]).read())
+            pkg = re.sub(r"[-_.]+", "-", (msg["Name"] or "").strip()).lower()
+            ver = (msg["Version"] or "").strip()
+            if not pkg or not ver:
+              sys.exit(f"ERROR: missing Name or Version metadata in {path}")
+            if pkg in pairs and pairs[pkg] != ver:
+              sys.exit(f"ERROR: version mismatch for {pkg}: {pairs[pkg]} vs {ver}")
+            pairs[pkg] = ver
+          pkgs = [{"name": k, "version": pairs[k]} for k in sorted(pairs)]
+          out_file = os.path.join(os.environ["RUNNER_TEMP"], "exit-gate-packages.json")
+          with open(out_file, "w", encoding="utf-8") as fh:
+            json.dump(pkgs, fh)
+          print(f"Validated {len(pkgs)} distribution(s):", pkgs)
+          PY
 
-      - name: Publish to PyPI
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Clean colliding staged versions and obtain OAuth token
+        id: ar_prep
+        shell: bash
         env:
-          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_UPLOAD_TOKEN }}
-        run: uv publish dist/*.whl
+          AR_PROJECT: oss-exit-gate-prod
+          AR_LOCATION: us
+          AR_REPO: litert-cli--pypi
+        run: |
+          set -euo pipefail
+          umask 077
+          while IFS=$'\t' read -r pkg_name pkg_ver; do
+            if gcloud artifacts versions describe "${pkg_ver}" \
+                --project="${AR_PROJECT}" \
+                --location="${AR_LOCATION}" \
+                --repository="${AR_REPO}" \
+                --package="${pkg_name}" >/dev/null 2>&1; then
+              echo "Deleting colliding staged version ${pkg_name}@${pkg_ver} from ${AR_REPO}..."
+              gcloud artifacts versions delete "${pkg_ver}" \
+                --project="${AR_PROJECT}" \
+                --location="${AR_LOCATION}" \
+                --repository="${AR_REPO}" \
+                --package="${pkg_name}" \
+                --quiet
+            fi
+          done < <(jq -r '.[] | "\(.name)\t\(.version)"' "${RUNNER_TEMP}/exit-gate-packages.json")
+
+          token="$(gcloud auth print-access-token)"
+          if [ -z "${token}" ]; then
+            echo "ERROR: failed to obtain OAuth access token" >&2
+            exit 1
+          fi
+          echo "::add-mask::${token}"
+          echo "oauth_token=${token}" >> "${GITHUB_OUTPUT}"
+
+      - name: Stage distributions to OSS Exit Gate Artifact Registry
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://us-python.pkg.dev/oss-exit-gate-prod/litert-cli--pypi/
+          user: oauth2accesstoken
+          password: ${{ steps.ar_prep.outputs.oauth_token }}
+          packages-dir: dist/
+          attestations: false
+          skip-existing: false
+
+      - name: Upload OSS Exit Gate release manifest
+        shell: bash
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          MANIFEST_BUCKET: gs://oss-exit-gate-prod-projects-bucket/litert-cli/pypi/manifests
+        run: |
+          set -euo pipefail
+          umask 077
+          manifest_path="${RUNNER_TEMP}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          trap 'rm -f "${manifest_path}" "${RUNNER_TEMP}/exit-gate-packages.json"' EXIT INT TERM
+          jq -n --slurpfile pkgs "${RUNNER_TEMP}/exit-gate-packages.json" '{
+            publish_all: false,
+            publishing_groups: [
+              {
+                packages: $pkgs[0]
+              }
+            ]
+          }' > "${manifest_path}"
+          gcloud storage cp --if-generation-match=0 "${manifest_path}" \
+            "${MANIFEST_BUCKET}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
 
   test-after-publish:
     needs: publish-nightly
@@ -127,7 +247,7 @@ jobs:
     name: Test Install and Import litert-cli-nightly from PyPI
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
 
